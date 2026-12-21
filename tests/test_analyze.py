@@ -293,7 +293,7 @@ class PE(unittest.TestCase):
         pe = pelib.parse(DLL_PE)
         self.assertTrue(pe.is64)
         self.assertEqual(pe.exports(), {0x1000: "DoWork", 0x1020: "Other"})
-        self.assertEqual(pe.relocs, [(0x1010, 8)])
+        self.assertEqual(list(pe.relocations()), [(0x1010, 8)])
         text = pe.sections[0]
         moved = pe.section_image(text, 0x7FFA00000000)
         self.assertEqual(struct.unpack_from("<Q", moved, 0x10)[0], 0x7FFA00000000 + 0x1000)
@@ -308,7 +308,7 @@ class PE(unittest.TestCase):
         names = set(pe.exports().values())
         self.assertIn("CreateFileW", names)
         self.assertTrue(any(s.executable for s in pe.sections))
-        self.assertTrue(pe.relocs)
+        self.assertTrue(next(pe.relocations(), None))
 
 
 if __name__ == "__main__":

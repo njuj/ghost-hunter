@@ -22,6 +22,7 @@ PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ = 
 THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION = 0x0040, 0x0800
 TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD = 0x2, 0x4
 INVALID_HANDLE = ctypes.c_void_p(-1).value
+ERROR_INVALID_PARAMETER, STILL_ACTIVE = 87, 259
 
 
 class MEMORY_BASIC_INFORMATION(ctypes.Structure):
@@ -66,6 +67,7 @@ _sig(k32.K32GetMappedFileNameW, W.DWORD, W.HANDLE, ctypes.c_void_p, W.LPWSTR, W.
 _sig(k32.K32QueryWorkingSetEx, W.BOOL, W.HANDLE, ctypes.c_void_p, W.DWORD)
 _sig(k32.QueryFullProcessImageNameW, W.BOOL, W.HANDLE, W.DWORD, W.LPWSTR, ctypes.POINTER(W.DWORD))
 _sig(k32.IsWow64Process, W.BOOL, W.HANDLE, ctypes.POINTER(W.BOOL))
+_sig(k32.GetExitCodeProcess, W.BOOL, W.HANDLE, ctypes.POINTER(W.DWORD))
 _sig(k32.CreateToolhelp32Snapshot, W.HANDLE, W.DWORD, W.DWORD)
 _sig(k32.Process32FirstW, W.BOOL, W.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
 _sig(k32.Process32NextW, W.BOOL, W.HANDLE, ctypes.POINTER(PROCESSENTRY32W))
@@ -231,6 +233,10 @@ class LiveProcess:
         buf = ctypes.create_unicode_buffer(1024)
         n = W.DWORD(1024)
         return buf.value if k32.QueryFullProcessImageNameW(self.h, 0, buf, ctypes.byref(n)) else None
+
+    def exited(self) -> bool:
+        code = W.DWORD()
+        return bool(k32.GetExitCodeProcess(self.h, ctypes.byref(code))) and code.value != STILL_ACTIVE
 
     def wow64(self) -> bool:
         b = W.BOOL()

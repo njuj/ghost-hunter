@@ -16,6 +16,7 @@ have done on its own:
 
 from __future__ import annotations
 
+import bisect
 import ntpath
 import os
 import struct
@@ -58,40 +59,60 @@ STUBS = [
 ]
 
 
+HEADERS = 0x10000                 # read from each file for its section table and data directories
+MAX_IMAGE_FILE = 512 << 20        # a file is read whole only to compare changed code; the largest seen was 365 MB
+
+
 @dataclass
 class Context:
-    """Caches shared across processes: parsed DLLs from disk, and the expected code of each mapping."""
+    """Caches shared across processes: the headers of each DLL on disk, and for the DLLs whose code changed,
+    their import ranges, exports and the expected code of each mapping. Whole files are not kept: a machine
+    maps gigabytes of them, and only the few with changed pages are compared."""
     files: dict[str, pelib.PE | None] = field(default_factory=dict)
     images: dict[tuple[str, int, int], bytes] = field(default_factory=dict)
+    tables: dict[str, tuple[list[tuple[int, int]], list[int], dict[int, str]]] = field(default_factory=dict)
     read_file: object = None
 
+    def _parse(self, path: str, size: int) -> pelib.PE | None:
+        try:
+            if self.read_file:
+                data = self.read_file(path)[:size]
+            else:
+                with open(path, "rb") as fh:
+                    data = fh.read(size)
+            return pelib.parse(data)
+        except (OSError, pelib.PEError, struct.error):
+            return None
+
     def pe(self, path: str) -> pelib.PE | None:
+        """The file's headers: sections, data directories, preferred base."""
         key = path.lower()
         if key not in self.files:
-            try:
-                if self.read_file:
-                    data = self.read_file(path)
-                else:
-                    with open(path, "rb") as fh:
-                        data = fh.read()
-                self.files[key] = pelib.parse(data)
-            except (OSError, pelib.PEError, struct.error):
-                self.files[key] = None
+            pe = self._parse(path, HEADERS)
+            if pe is not None:
+                pe.data = pe.data[:pe.size_of_headers]
+            self.files[key] = pe
         return self.files[key]
 
+    def image(self, path: str, end: int) -> pelib.PE | None:
+        """The file up to the end of its last section (an installer's overlay is never read)."""
+        return self._parse(path, end)
 
-def is_jit_host(proc: Process) -> bool:
-    if proc.name.lower() in JIT_PROCESSES:
-        return True
-    if any(m.name.lower() in JIT_MODULES for m in proc.modules):
-        return True
+
+def is_jit_host(proc: Process) -> str:
+    """Why this process may run code it generated: the JIT engine it loaded, V8 files next to it, or its name
+    ('' when none of these)."""
+    m = next((m for m in proc.modules if m.name.lower() in JIT_MODULES), None)
+    if m:
+        return f"{m.name} is loaded"
     if proc.path:
         folder = os.path.dirname(proc.path)
-        try:
-            return any(os.path.exists(os.path.join(folder, m)) for m in V8_MARKERS)
-        except OSError:
-            return False
-    return False
+        marker = next((f for f in V8_MARKERS if os.path.exists(os.path.join(folder, f))), None)
+        if marker:
+            return f"{marker} is next to the program"
+    if proc.name.lower() in JIT_PROCESSES:
+        return f"the process is named {proc.name} (nothing else shows a JIT engine)"
+    return ""
 
 
 def is_chromium(proc: Process) -> bool:
@@ -169,20 +190,23 @@ def check_hollowing(proc: Process) -> list[Finding]:
     if r is None:
         return [Finding("hollowed", "critical", "The process's main image is gone from memory",
                         f"the PEB points to {proc.image_base:#x}, where nothing is mapped", proc.image_base,
-                        technique="T1055.012")]
+                        technique="T1055.012", evidence={"peb_image_base": f"{proc.image_base:#x}", "mapped": None})]
     if r.type != MEM_IMAGE:
         return [Finding("hollowed", "critical", "Process hollowing: the main image is private memory",
                         f"{proc.name} was started from {proc.path}, but the image its PEB points to at "
                         f"{proc.image_base:#x} is {prot_name(r.protect)} private memory, not a mapped file",
-                        proc.image_base, r.size, proc.read(proc.image_base, 64), "T1055.012")]
+                        proc.image_base, r.size, proc.read(proc.image_base, 64), "T1055.012",
+                        {"peb_image_base": f"{proc.image_base:#x}", "mapped": f"{prot_name(r.protect)} private memory",
+                         "started_from": proc.path})]
     if r.mapped_path and _norm(r.mapped_path) != _norm(proc.path) and ntpath.basename(_norm(r.mapped_path)) != ntpath.basename(_norm(proc.path)):
         return [Finding("hollowed", "critical", "Process hollowing: the main image is a different file",
                         f"started as {proc.path}, but the image in memory is mapped from {r.mapped_path}",
-                        proc.image_base, technique="T1055.012")]
+                        proc.image_base, technique="T1055.012",
+                        evidence={"peb_image_base": f"{proc.image_base:#x}", "mapped": r.mapped_path, "started_from": proc.path})]
     return []
 
 
-def check_private_code(proc: Process, jit: bool, trampolines: dict[int, str] | None = None) -> list[Finding]:
+def check_private_code(proc: Process, jit: str, trampolines: dict[int, str] | None = None) -> list[Finding]:
     trampolines = trampolines or {}
     findings: list[Finding] = []
     explained = 0
@@ -202,6 +226,8 @@ def check_private_code(proc: Process, jit: bool, trampolines: dict[int, str] | N
         size = sum(r.size for r in regs)
         prots = "/".join(sorted({prot_name(r.protect) for r in exec_regs})) or prot_name(regs[0].protect)
         kind = "private" if regs[0].type == MEM_PRIVATE else "mapped"
+        where = {"allocation": f"{base:#x}", "size": size, "type": kind, "protect": prots,
+                 "alloc_protect": prot_name(regs[0].alloc_protect)}
         hit = False
         if exec_regs and (pelib.looks_like_pe(head) or pelib.headerless_pe(head)):
             wiped = not pelib.looks_like_pe(head)
@@ -209,15 +235,18 @@ def check_private_code(proc: Process, jit: bool, trampolines: dict[int, str] | N
                                     "A DLL or EXE mapped by hand into memory" + (" (its MZ header wiped)" if wiped else ""),
                                     f"{size:,} bytes of {kind} {prots} memory at {base:#x} hold a PE image that no file "
                                     f"on disk stands behind: reflective DLL injection or manual mapping",
-                                    base, size, head[:64], "T1620"))
+                                    base, size, head[:64], "T1620",
+                                    {**where, "pe_header": "PE signature, MZ wiped" if wiped else "MZ and PE signature"}))
             hit = True
-        for stub, what in STUBS:
-            for r in exec_regs:
-                first = head[r.base - base:r.base - base + len(stub)] if r.base - base < len(head) else proc.read(r.base, len(stub))
-                if first == stub:
+        longest = max(len(stub) for stub, _ in STUBS)
+        for r in exec_regs:
+            first = head[r.base - base:r.base - base + longest] if r.base - base < len(head) else proc.read(r.base, longest)
+            for stub, what in STUBS:
+                if first.startswith(stub):
                     findings.append(Finding("shellcode", "critical", "Executable memory starts like known shellcode",
                                             f"{what}, in {kind} {prot_name(r.protect)} memory at {r.base:#x}",
-                                            r.base, r.size, proc.read(r.base, 64), "T1055"))
+                                            r.base, r.size, proc.read(r.base, 64), "T1055",
+                                            {**where, "region": f"{r.base:#x}", "starts_with": stub.hex()}))
                     hit = True
         if base in starts:
             tids = starts[base]
@@ -226,7 +255,8 @@ def check_private_code(proc: Process, jit: bool, trampolines: dict[int, str] | N
                                     f"thread{'s' if len(tids) > 1 else ''} {', '.join(map(str, tids[:8]))} began in {kind} "
                                     f"{prots} memory at {base:#x} ({size:,} bytes): code injected and started with "
                                     f"CreateRemoteThread or a similar call" + (" (this process also runs a JIT engine)" if jit else ""),
-                                    base, size, proc.read(base, 64), "T1055"))
+                                    base, size, proc.read(base, 64), "T1055",
+                                    {**where, "threads": tids, **({"lowered_by": f"JIT engine: {jit}"} if jit else {})}))
             hit = True
         if not hit and exec_regs:
             if base in trampolines:
@@ -245,7 +275,9 @@ def check_private_code(proc: Process, jit: bool, trampolines: dict[int, str] | N
         findings.append(Finding("unbacked-exec", sev, "Executable memory with no file behind it",
                                 f"{what}. " + ("Expected here: this process runs a JIT engine (JavaScript, .NET or Java)."
                                                if jit else "Normal for JIT engines; in other programs it is where injected code lives."),
-                                first.base, total, proc.read(first.base, 32)))
+                                first.base, total, proc.read(first.base, 32),
+                                evidence={"regions": len(rest), "writable": len(rwx), "mapped": len(mapped),
+                                          **({"lowered_by": f"JIT engine: {jit}"} if jit else {})}))
     return findings
 
 
@@ -303,7 +335,7 @@ def _pointer(proc: Process, addr: int, size: int) -> int | None:
     return val if val and proc.region_at(val) is not None else None
 
 
-def check_modules(proc: Process, ctx: Context, jit: bool, trampolines: dict[int, str] | None = None) -> list[Finding]:
+def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, str] | None = None) -> list[Finding]:
     trampolines = {} if trampolines is None else trampolines
     findings: list[Finding] = []
     hooks: list[_Hook] = []
@@ -316,22 +348,34 @@ def check_modules(proc: Process, ctx: Context, jit: bool, trampolines: dict[int,
             findings.append(Finding("phantom-module", "high", "Code mapped from a file that no longer exists",
                                     f"{m.path} is mapped at {m.base:#x} but the file is gone from disk "
                                     f"(process doppelganging, phantom DLL hollowing, or a deleted dropper)",
-                                    m.base, m.size, technique="T1055.013"))
+                                    m.base, m.size, technique="T1055.013", evidence={"module": m.path}))
             continue
         pe = ctx.pe(m.path) if m.path and m.path != "?" else None
         if pe is None:
             continue
-        code = [(s, m.base + s.rva, s.vsize or s.raw_size) for s in pe.sections if s.executable]
+        # the file's section sizes are only claims: what is compared never goes past the mapped module
+        code = [(s, m.base + s.rva, min(s.vsize or s.raw_size, m.size - s.rva)) for s in pe.sections
+                if s.executable and s.rva < m.size]
         dirty = [(s, start, size, pages) for s, start, size in code if (pages := proc.private_code_pages(start, size))]
         if not dirty:
             continue
-        skip = pe.iat_ranges()
-        exports = pe.exports()
+        lpath = m.path.lower()
+        if lpath not in ctx.tables or any((lpath, m.base, s.rva) not in ctx.images for s, *_ in dirty):
+            end = max([pe.size_of_headers, *(s.raw_ptr + s.raw_size for s in pe.sections)])
+            full = ctx.image(m.path, end) if end <= MAX_IMAGE_FILE else None
+            if full is None:
+                if end > MAX_IMAGE_FILE:
+                    proc.limits.append(f"{m.name}: changed code not compared, its file is {end >> 20} MB "
+                                       f"(more than {MAX_IMAGE_FILE >> 20} MB)")
+                continue
+            exp = full.exports()
+            ctx.tables[lpath] = (full.iat_ranges(), sorted(exp), exp)
+            for s, start, size, _ in dirty:
+                if (lpath, m.base, s.rva) not in ctx.images:
+                    ctx.images[(lpath, m.base, s.rva)] = full.section_image(s, m.base, size)
+        skip, export_rvas, exports = ctx.tables[lpath]
         for s, start, size, pages in dirty:
-            key = (m.path.lower(), m.base, s.rva)
-            if key not in ctx.images:
-                ctx.images[key] = pe.section_image(s, m.base)
-            expected = ctx.images[key]
+            expected = ctx.images[(lpath, m.base, s.rva)]
             for page in pages:
                 off = page - start
                 lo, hi = max(0, off), min(size, off + 0x1000)
@@ -340,7 +384,8 @@ def check_modules(proc: Process, ctx: Context, jit: bool, trampolines: dict[int,
                 live = proc.read(start + lo, hi - lo)
                 for a, b in _diff_runs(live, expected[lo:hi], skip, s.rva + lo):
                     rva = s.rva + lo + a
-                    fn = next(((f, name) for f, name in exports.items() if f <= rva < f + 16), None)
+                    i = bisect.bisect_right(export_rvas, rva) - 1
+                    fn = (export_rvas[i], exports[export_rvas[i]]) if i >= 0 and rva < export_rvas[i] + 16 else None
                     at = m.base + (fn[0] if fn else rva)
                     target = jump_target(proc.read(at, 16), at, proc.read, not proc.wow64)
                     if target is None and fn:                        # the jump can sit a few bytes in (after mov eax, n)
@@ -388,29 +433,36 @@ def check_modules(proc: Process, ctx: Context, jit: bool, trampolines: dict[int,
     for key, hs in groups.items():
         names = ", ".join(f"{h.module.name}!{h.label}" for h in hs[:6]) + (f" and {len(hs) - 6} more" if len(hs) > 6 else "")
         n = f"{len(hs)} function{'s' if len(hs) > 1 else ''}"
+        ev = {"functions": [f"{h.module.name}!{h.label}" for h in hs[:64]], "count": len(hs),
+              "destination": "unknown" if key == "?" else key[1:] if key.startswith("@") else key,
+              "trampolines": max(h.hops for h in hs)}
         if key == "?":
             findings.append(Finding("inline-hook", "high", f"{n} rewritten in memory", f"{names}: their first bytes changed",
-                                    hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1562"))
+                                    hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1562", ev))
         elif key.startswith("@") and _chromium_sandbox(proc, hs):
             # low, not info: malware hiding behind the same pattern still shows up in a normal scan
             findings.append(Finding("inline-hook", "low", f"{n} redirected by Chromium's sandbox",
                                     f"{names} jump to private memory at {key[1:]}: the sandbox broker routes these "
                                     "ntdll calls through its policy checks in every sandboxed Chromium/Electron child "
-                                    "(expected)", hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1055"))
+                                    "(expected)", hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1055",
+                                    {**ev, "lowered_by": "only ntdll functions Chromium's sandbox intercepts, in a Chromium process"}))
         elif key.startswith("@"):
             findings.append(Finding("inline-hook", "critical", f"{n} hooked into memory no file stands behind",
                                     f"{names} now jump to private memory at {key[1:]}: injected code runs before the real function",
-                                    hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1055"))
+                                    hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1055", ev))
         else:
             own = _norm(key) == main
             findings.append(Finding("inline-hook", "low" if own else "medium",
                                     f"{n} hooked by {ntpath.basename(key)}",
                                     f"{names} now jump into {key}" + (" (the program hooks itself)" if own else
                                     ": usually a security product, an overlay or a customisation tool; malware does it to hide"),
-                                    hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1056.004"))
+                                    hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1056.004",
+                                    {**ev, "lowered_by": "the hooks lead into the program's own image" if own else
+                                     "the hooks lead into a DLL mapped from a file"}))
     for path, n in selfpatch.items():
         findings.append(Finding("modified-code", "info", f"{ntpath.basename(path)} patched its own code",
-                                f"{n:,} bytes differ from disk: this runtime rewrites parts of itself while it runs (expected)"))
+                                f"{n:,} bytes differ from disk: this runtime rewrites parts of itself while it runs (expected)",
+                                evidence={"module": path, "bytes": n, "lowered_by": "a runtime known to patch its own code"}))
     for path, ps in patched.items():
         m = ps[0][0]
         total = sum(p[3] for p in ps)
@@ -420,7 +472,8 @@ def check_modules(proc: Process, ctx: Context, jit: bool, trampolines: dict[int,
                                 f"{m.name} was overwritten in memory (module stomping)" if stomped else f"Code of {m.name} was changed in memory",
                                 f"{total:,} bytes in {len(ps)} place{'s' if len(ps) > 1 else ''} differ from {path} on disk"
                                 + (" (the program's own image)" if _norm(path) == main else ""),
-                                ps[0][2], total, proc.read(ps[0][2], 32), "T1055" if stomped else "T1562"))
+                                ps[0][2], total, proc.read(ps[0][2], 32), "T1055" if stomped else "T1562",
+                                {"module": path, "bytes": total, "places": len(ps), "code_size": size}))
     return findings
 
 
@@ -434,7 +487,7 @@ def check_imports(proc: Process, ctx: Context, trampolines: dict[int, str]) -> l
             continue
         rva, size = pe.dirs[12]
         raw = proc.read(m.base + rva, min(size, 0x10000))
-        bad: dict[int, list[int]] = {}
+        bad: dict[int, tuple[Region, list[int]]] = {}
         led: dict[str, list[int]] = {}
         for k in range(0, len(raw) - width + 1, width):
             val = int.from_bytes(raw[k:k + width], "little")
@@ -448,21 +501,27 @@ def check_imports(proc: Process, ctx: Context, trampolines: dict[int, str]) -> l
                     led.setdefault(owner.path, []).append(m.base + rva + k)
                     trampolines[r.alloc_base] = owner.path
                 else:
-                    bad.setdefault(r.alloc_base, []).append(m.base + rva + k)
+                    bad.setdefault(r.alloc_base, (r, []))[1].append(m.base + rva + k)
                     trampolines[r.alloc_base] = ""
-        for base, slots in bad.items():
+        for base, (r, slots) in bad.items():
+            # r, not the allocation's first page: that page may be reserved and never committed
             findings.append(Finding("iat-hook", "critical", f"{len(slots)} import{'s' if len(slots) > 1 else ''} of {m.name} redirected into private memory",
-                                    f"entries of {m.name}'s import table now point into {prot_name(proc.region_at(base).protect)} memory "
+                                    f"entries of {m.name}'s import table now point into {prot_name(r.protect)} memory "
                                     f"at {base:#x} instead of the DLLs it imports: calls go through injected code first",
-                                    slots[0], len(slots) * width, proc.read(base, 32), "T1055"))
+                                    slots[0], len(slots) * width, proc.read(base, 32), "T1055",
+                                    {"slots": [f"{a:#x}" for a in slots[:64]], "count": len(slots), "destination": f"{base:#x}"}))
         for path, slots in led.items():
             findings.append(Finding("iat-hook", "medium", f"{len(slots)} import{'s' if len(slots) > 1 else ''} of {m.name} redirected to {ntpath.basename(path)}",
                                     f"entries of {m.name}'s import table go through a stub into {path}",
-                                    slots[0], len(slots) * width, technique="T1056.004"))
+                                    slots[0], len(slots) * width, technique="T1056.004",
+                                    evidence={"slots": [f"{a:#x}" for a in slots[:64]], "count": len(slots), "destination": path,
+                                              "lowered_by": "the stub leads into a DLL mapped from a file"}))
     return findings
 
 
-MAX_STACK = 1 << 20
+MAX_STACK = 1 << 20               # one thread's committed stack
+MAX_STACKS = 16 << 20             # all threads of a process; on a desktop PC no process needed more than 4.9 MB
+MAX_CALL_READS = 4096             # candidates checked for a call before them; on the same PC no process needed more than 224
 
 
 def call_before(prefix: bytes) -> bool:
@@ -478,53 +537,72 @@ def call_before(prefix: bytes) -> bool:
             or (p[-6] == 0xFF and 0x90 <= p[-5] <= 0x97))                   # call [reg+disp32]
 
 
-def check_stacks(proc: Process, jit: bool) -> list[Finding]:
+def check_stacks(proc: Process, jit: str) -> list[Finding]:
     """Walk each thread's stack for return addresses into private memory. A sleeping implant can start its
     threads inside a real DLL and hide its code while it waits, but the way back into that code has to stay
     on the stack. Read-only: the stack is read from the TEB's bounds, no thread is suspended."""
     if proc.wow64:
         return []                                       # shortcut: 32-bit stacks not walked, add if WOW64 matters
     hits: dict[int, dict] = {}
-    for t in proc.threads:
+    called: dict[int, bool] = {}                        # return address -> a call precedes it, for all threads
+    stacks: set[tuple[int, int]] = set()
+    budget, unchecked = MAX_STACKS, 0
+    for i, t in enumerate(proc.threads):
         if not t.teb:
             continue
         tib = proc.read(t.teb, 0x18)
         if len(tib) < 0x18:
             continue
         top, limit = struct.unpack_from("<QQ", tib, 8)
-        if not 0 < limit < top or top - limit > MAX_STACK:
+        if not 0 < limit < top or top - limit > MAX_STACK or (limit, top) in stacks:
             continue
+        if top - limit > budget:
+            proc.limits.append(f"stacks of {len(proc.threads) - i} threads not read: "
+                               f"{MAX_STACKS >> 20} MB of stacks already read in this process")
+            break
+        budget -= top - limit
+        stacks.add((limit, top))
         stack = proc.read(limit, top - limit)
-        seen: set[int] = set()
-        for (v,) in struct.iter_unpack("<Q", stack[:len(stack) & ~7]):
-            if v < 0x10000 or v in seen:
+        for (v,) in dict.fromkeys(struct.iter_unpack("<Q", stack[:len(stack) & ~7])):
+            if v < 0x10000:
                 continue
-            seen.add(v)
             r = proc.region_at(v)
             if r is None or r.type == MEM_IMAGE or v in (r.base, r.alloc_base):
                 continue                                # a return address always follows a call, never starts a block
-            alloc_exec = bool(r.alloc_protect & EXECUTABLE)
-            if not (r.executable or alloc_exec):
+            if not (r.executable or r.alloc_protect & EXECUTABLE):
                 continue                                # a pointer to data, not a way back into code
-            called = call_before(proc.read(v - 7, 7))
-            if r.executable and not called:
-                continue
+            if jit and not r.executable and v % 8 == 0:
+                continue                                # .NET keeps data in RWX-reserved pages: aligned values are object pointers
+            if r.executable:
+                if v not in called:
+                    if len(called) == MAX_CALL_READS:
+                        unchecked += 1
+                        continue
+                    called[v] = call_before(proc.read(v - 7, 7))
+                if not called[v]:
+                    continue
             h = hits.setdefault(r.alloc_base, {"tids": [], "ret": v, "masked": False, "region": r})
             if t.tid not in h["tids"]:
                 h["tids"].append(t.tid)
             if not r.executable:
                 h["masked"], h["ret"], h["region"] = True, v, r
+    if unchecked:
+        proc.limits.append(f"{unchecked:,} stack values into executable memory not checked for a call: "
+                           f"{MAX_CALL_READS:,} already were")
     findings = []
     for base, h in sorted(hits.items()):
         r, tids, n = h["region"], h["tids"], len(h["tids"])
         who = f"thread{'s' if n > 1 else ''} {', '.join(map(str, tids[:8]))}"
+        ev = {"threads": tids, "return_address": f"{h['ret']:#x}", "after_call": not h["masked"],
+              "protect": prot_name(r.protect), "alloc_protect": prot_name(r.alloc_protect),
+              **({"lowered_by": f"JIT engine: {jit}"} if jit else {})}
         if h["masked"]:
             findings.append(Finding(
-                "stack-return", "medium" if jit else "critical", "Sleeping code hidden as non-executable memory",
+                "stack-return", "low" if jit else "critical", "Sleeping code hidden as non-executable memory",
                 f"{who} will return to {h['ret']:#x}, in private {prot_name(r.protect)} memory that was allocated "
                 f"{prot_name(r.alloc_protect)}: the code was made non-executable while it waits, the way sleep-masking "
                 f"implants (Ekko, Foliage, Cobalt Strike sleep mask) hide from memory scanners",
-                h["ret"], r.size, proc.read(r.base, 32), "T1055"))
+                h["ret"], r.size, proc.read(r.base, 32), "T1055", ev))
         else:
             findings.append(Finding(
                 "stack-return", "info" if jit else "critical",
@@ -533,7 +611,7 @@ def check_stacks(proc: Process, jit: bool) -> list[Finding]:
                 f"{prot_name(r.protect)} memory: " + ("expected, this process runs a JIT engine (JavaScript, .NET or Java)"
                                                      if jit else "injected code is on the call stack even though the "
                                                      "thread started inside a real module"),
-                h["ret"], r.size, proc.read(h["ret"] - 16, 32), "T1055"))
+                h["ret"], r.size, proc.read(h["ret"] - 16, 32), "T1055", ev))
     return findings
 
 
@@ -544,10 +622,11 @@ def analyze(proc: Process, ctx: Context | None = None) -> list[Finding]:
     hooks = check_modules(proc, ctx, jit, trampolines)
     imports = check_imports(proc, ctx, trampolines)
     findings = check_hollowing(proc) + check_private_code(proc, jit, trampolines) + hooks + imports
-    started = {f.address for f in findings if f.rule == "thread-start"}
+    # a thread that started there, or a hook's trampoline that leads into a DLL, is reported once already
+    reported = {f.address for f in findings if f.rule == "thread-start"} | {b for b, owner in trampolines.items() if owner}
     for f in check_stacks(proc, jit):
         r = proc.region_at(f.address)
-        if f.severity == "info" or r is None or r.alloc_base not in started or "non-executable" in f.title:
-            findings.append(f)                          # a thread that started there is reported once already
+        if f.severity == "info" or r is None or r.alloc_base not in reported or "non-executable" in f.title:
+            findings.append(f)
     from .model import RANK
     return sorted(findings, key=lambda f: (RANK[f.severity], f.address or 0))

@@ -1,0 +1,80 @@
+# Changelog
+
+## 0.3.0
+
+A scanned process controls its own memory, its TEBs and PEB, the names of its modules, and sometimes
+the file behind a mapped image (process herpaderping leaves any content at that path). This release
+bounds everything read from them, keeps one process from ending the scan, and makes every finding
+explain itself. Numbers below are from synthetic probes and from scans of my own Windows 11 PC,
+measured on 0.2.0 and on this release.
+
+### Security
+- Memory of a whole-machine scan: every DLL file of every process was read whole and kept until the
+  end, with each file's relocations expanded into a list (4.3 GB of files and 23 million relocation
+  entries; peak 6.7 GB for 183 processes). Only headers are kept now; a file is read only when one of
+  its code pages changed, only up to the end of its last section, and relocations are applied to the
+  section being compared. Peak 127 MB for 202 processes, 67 s -> 48 s. A 200 MB installer's
+  overlay is no longer read.
+- Forged sizes in the file on disk: a relocation directory size of 1 GB made every scan of a process
+  that maps it allocate 2 GB, and so did an executable section claiming 1 GB. A relocation table is
+  now read no further than the file holds, and code is compared no further than the module is mapped.
+- A delay-load table of non-zero descriptors was walked one pointer at a time (64 KB of them: 24.6 s).
+  Each name table is now read at once, and at most 1,024 descriptors are read (0.2 s).
+- Export lookup was linear per changed byte run: 60,000 exports and a code section changed every
+  9 bytes took 27.8 s. Exports are now searched by bisection (0.75 s).
+- Thread stacks: each TEB's stack bounds were trusted per thread, so 20 threads naming one 1 MB
+  "stack" were read 20 times (10.6 s), and every distinct value cost a memory read. A stack range is
+  now read once, all stacks of a process together are read up to 16 MB, and at most 4,096 values are
+  checked for a `call` before them (20 threads naming one stack: 0.2 s; 32 distinct forged stacks:
+  4.2 million reads of 60 MB before, 4,131 reads of 16 MB now). Returns into code made non-executable
+  need no such check, so decoys cannot use up the budget that finds a sleep-masked implant.
+- An import slot pointing into an allocation whose first page was never committed raised
+  `AttributeError` and ended the whole scan. Fixed; and if one process's analysis fails for any reason,
+  the error is listed for that process and the scan goes on.
+- Terminal injection: export names (read from the DLL file), module paths and process names were
+  printed raw, so `ESC`, a newline or U+202E could clear the screen, add a fake line or reverse a name.
+  They are now shown escaped. `--dump` file names keep only letters, digits, `.`, `-` and `_` (a
+  process started from an alternate data stream has `:` in its name), and one block is dumped once
+  even when several findings point at it.
+
+### Detection
+- A thread waiting inside a function hooked by a security product, whose stub calls into the
+  product's DLL, was reported as a critical `stack-return` next to the hook's own `medium` or `low`
+  finding. It is now reported with the hook. Returns into code made non-executable are always kept.
+- JIT hosts: GitHub's Windows runner gave 172 `medium` "sleeping code hidden as non-executable memory"
+  findings with 0.2.0, all in its two .NET processes; 155 of the 172 addresses were 8-byte aligned. .NET
+  keeps data in pages it reserved as executable, so a pointer to that data looked like a way back into
+  masked code. In a JIT host, aligned values are now not taken as return addresses into such memory,
+  and the rest are `low` (was `medium`). Outside JIT hosts nothing changed: such a return is critical.
+- Every finding carries `evidence`: the allocation and its protections, the threads, the hooked
+  functions and where they lead, the bytes changed. When a severity was lowered, `lowered_by` says why:
+  which JIT engine is loaded, the Chromium sandbox pattern, a hook leading into a DLL or the program
+  itself, a runtime that patches itself. A process treated as a JIT host only because of its name says
+  so.
+- Unchanged on every check: the nine live targets give the same findings as 0.2.0, and two
+  whole-machine scans with 0.2.0 around one with this release differ only by processes that started or
+  exited in between and by return addresses inside JIT code (`info`).
+
+### Output
+- JSON `schema_version: 2`, additive only: per finding `evidence`; per process `complete` and `limits`;
+  top level `exited` (processes gone before they could be opened, also counted in `skipped`).
+- The text report prints `incomplete:` lines for a process a limit stopped, also when it has no
+  findings, and separates processes that exited from those that could not be opened.
+
+### Known limitations
+- Code pages still shared with the image section are not compared, so an image whose file was
+  rewritten after mapping (herpaderping) is not detected, and changed pages of such an image are
+  compared with the rewritten file.
+- A process that forges its TEBs can use up the stack budgets; the process is then reported as
+  incomplete, but return addresses past the budget are not looked at. Threads with more than 1 MB of
+  committed stack are still skipped, as in 0.2.0.
+- A process named like a JIT host, or one that loads a JIT engine, gets JIT-level severities for
+  executable memory and stack returns. The evidence names the reason; it is not proof. In such a
+  process a sleep-masked implant whose return address is 8-byte aligned is missed, and one that is not
+  is `low`.
+- The memory map is read in full: a process can make it as long as its committed memory allows
+  (250,000 regions, 1 GB committed, took 4.4 s and 75 MB to scan).
+- Changed code in a file larger than 512 MB is not compared; this is listed as a limit.
+- A thread whose start address is no longer mapped is not reported, as in 0.2.0.
+- The time limits in the tests are generous wall-clock bounds (5 s for a case that took 21 s on
+  0.2.0); the other bounds are counted in bytes and reads.

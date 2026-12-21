@@ -81,6 +81,7 @@ class Process:
     wow64: bool = False
     read: Callable[[int, int], bytes] = lambda addr, size: b""
     private_code_pages: Callable[[int, int], list[int]] = lambda base, size: []   # non-shared resident pages
+    limits: list[str] = field(default_factory=list)  # what was left unexamined: the findings are incomplete
 
     @cached_property
     def modules(self) -> list[Module]:
@@ -122,11 +123,12 @@ class Finding:
     size: int | None = None
     preview: bytes = b""
     technique: str | None = None   # MITRE ATT&CK
+    evidence: dict = field(default_factory=dict)   # what was observed, and what lowered the severity
 
     def to_dict(self) -> dict:
         return {"rule": self.rule, "severity": self.severity, "title": self.title, "detail": self.detail,
                 "address": f"{self.address:#x}" if self.address is not None else None, "size": self.size,
-                "preview": self.preview.hex(), "technique": self.technique}
+                "preview": self.preview.hex(), "technique": self.technique, "evidence": self.evidence}
 
 
 SEVERITIES = ["critical", "high", "medium", "low", "info"]

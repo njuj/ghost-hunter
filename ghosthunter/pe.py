@@ -4,10 +4,11 @@ memory: section layout, base relocations, the import address table, and the expo
 from __future__ import annotations
 
 import struct
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 SCN_CNT_CODE = 0x00000020
 SCN_MEM_EXECUTE = 0x20000000
+MAX_DELAY_DLLS = 1024              # delay-load descriptors read; the loader sets no limit, real DLLs have a few dozen
 
 
 class PEError(ValueError):
@@ -38,7 +39,6 @@ class PE:
     entry_rva: int
     sections: list[Section]
     dirs: list[tuple[int, int]]                          # (rva, size) per data directory
-    relocs: list[tuple[int, int]] = field(default_factory=list)   # (rva, width)
     _exports: dict[int, str] | None = None
 
     # ── layout ──────────────────────────────────────────────────────────────
@@ -68,15 +68,16 @@ class PE:
                 out[lo - rva:lo - rva + len(chunk)] = chunk
         return bytes(out)
 
-    def section_image(self, s: Section, load_base: int) -> bytes:
-        """A section's bytes as they should be in memory at load_base, relocations applied."""
-        size = s.vsize or s.raw_size
+    def section_image(self, s: Section, load_base: int, size: int | None = None) -> bytes:
+        """A section's first `size` bytes (default: all of it) as they should be in memory at load_base,
+        relocations applied."""
+        size = min(size, s.vsize or s.raw_size) if size is not None else s.vsize or s.raw_size
         img = bytearray(size)
         raw = self.data[s.raw_ptr:s.raw_ptr + min(s.raw_size, size)]
         img[:len(raw)] = raw
         delta = load_base - self.image_base
         if delta:
-            for rva, width in self.relocs:
+            for rva, width in self.relocations(s.rva, s.rva + size):
                 o = rva - s.rva
                 if 0 <= o <= size - width:
                     fmt = "<Q" if width == 8 else "<I"
@@ -94,16 +95,13 @@ class PE:
             # delay-load descriptors: 32 bytes each, the IAT RVA at +12
             rva, size = self.dirs[13]
             ptr = 8 if self.is64 else 4
-            for k in range(0, size, 32):
+            for k in range(0, min(size, 32 * MAX_DELAY_DLLS), 32):
                 d = self.mapped(rva + k, 32)
-                if len(d) < 32 or not any(d):
+                if not any(d):
                     break
-                iat, names = struct.unpack_from("<I", d, 12)[0], struct.unpack_from("<I", d, 16)[0]
-                n = 0
-                while n < 4096:
-                    if not any(self.mapped(names + n * ptr, ptr)):
-                        break
-                    n += 1
+                iat, names = struct.unpack_from("<II", d, 12)
+                entries = memoryview(self.mapped(names, 4096 * ptr)).cast("Q" if ptr == 8 else "I").tolist()
+                n = entries.index(0) if 0 in entries else 4096
                 if iat:
                     out.append((iat, iat + (n + 1) * ptr))
         return out
@@ -134,6 +132,26 @@ class PE:
             raw = self.mapped(name_rva, 128)
             self._exports.setdefault(f, raw.split(b"\0", 1)[0].decode("ascii", "replace"))
         return self._exports
+
+    def relocations(self, lo: int = 0, hi: int = 1 << 32):
+        """(rva, width) of the base relocations that fall in [lo, hi). Read on demand: a file's table can
+        hold millions of entries, and only the pages being compared need them."""
+        if len(self.dirs) <= 5 or not self.dirs[5][1]:
+            return
+        rva, size = self.dirs[5]
+        blob = self.mapped(rva, min(size, len(self.data)))      # the table cannot hold more than the file does
+        pos = 0
+        while pos + 8 <= len(blob):
+            page, block = struct.unpack_from("<II", blob, pos)
+            if block < 8:
+                break
+            if page + 0x1000 > lo and page < hi:
+                for k in range(pos + 8, min(pos + block, len(blob)) - 1, 2):
+                    entry, = struct.unpack_from("<H", blob, k)
+                    kind, off = entry >> 12, entry & 0xFFF
+                    if kind in (3, 10) and lo <= page + off < hi:
+                        yield page + off, 8 if kind == 10 else 4
+            pos += block
 
 
 def parse(data: bytes) -> PE:
@@ -170,30 +188,7 @@ def parse(data: bytes) -> PE:
         vsize, rva, raw_size, raw_ptr = struct.unpack_from("<IIII", data, o + 8)
         flags, = struct.unpack_from("<I", data, o + 36)
         sections.append(Section(name, rva, vsize, raw_ptr, raw_size, flags))
-    pe = PE(data, is64, image_base, size_of_image, size_of_headers, entry_rva, sections, dirs)
-    pe.relocs = _relocations(pe)
-    return pe
-
-
-def _relocations(pe: PE) -> list[tuple[int, int]]:
-    if len(pe.dirs) <= 5 or not pe.dirs[5][1]:
-        return []
-    rva, size = pe.dirs[5]
-    blob = pe.mapped(rva, size)
-    out, pos = [], 0
-    while pos + 8 <= len(blob):
-        page, block = struct.unpack_from("<II", blob, pos)
-        if block < 8:
-            break
-        for k in range(pos + 8, min(pos + block, len(blob)) - 1, 2):
-            entry, = struct.unpack_from("<H", blob, k)
-            kind, off = entry >> 12, entry & 0xFFF
-            if kind == 10:
-                out.append((page + off, 8))
-            elif kind == 3:
-                out.append((page + off, 4))
-        pos += block
-    return out
+    return PE(data, is64, image_base, size_of_image, size_of_headers, entry_rva, sections, dirs)
 
 
 def looks_like_pe(buf: bytes) -> bool:

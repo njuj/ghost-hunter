@@ -1,0 +1,357 @@
+"""What a hostile process can do to the scanner: forge the DLL file behind one of its mappings (process
+herpaderping leaves any content at the path of a mapped image), forge its threads' stack bounds, point
+its import table into odd memory, and put escape sequences in names. Also the evidence each finding
+carries and how the CLI reports what it could not examine.
+
+Synthetic snapshots run on any OS. Live tests on Windows only read the test's own child processes."""
+
+import json
+import os
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import tracemalloc
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from ghosthunter import pe as pelib  # noqa: E402
+from ghosthunter.analyze import MAX_CALL_READS, MAX_STACKS, Context, analyze  # noqa: E402
+from ghosthunter.cli import dump, render  # noqa: E402
+from ghosthunter.model import MEM_IMAGE, MEM_PRIVATE, Process, Region, Thread  # noqa: E402
+from pebuild import make_pe  # noqa: E402
+from test_analyze import (DLL, DLL_BASE, EXE, EXE_BASE, EXE_PE, HEAP, RW, RWX, RX, Memory, image_regions, load,  # noqa: E402
+                          make_process, rules)
+
+DIRS, SECTIONS = 0x80 + 24 + 112, 0x80 + 24 + 240          # data directories and section table in pebuild's layout
+TARGET = Path(__file__).resolve().parent / "target.py"
+
+
+class CountingMemory(Memory):
+    def __init__(self):
+        super().__init__()
+        self.reads, self.read_bytes = [], 0
+
+    def read(self, addr, size):
+        self.reads.append(size)
+        self.read_bytes += size
+        return super().read(addr, size)
+
+
+def forged(data: bytes, offset: int, fmt: str, *values) -> bytes:
+    out = bytearray(data)
+    struct.pack_into(fmt, out, offset, *values)
+    return bytes(out)
+
+
+def process_with(dll: bytes, mapped: bytes | None = None, mem=None, extra=(), path=DLL):
+    """app.exe and a DLL whose file on disk is `dll` and whose memory holds `mapped` as the loader lays it out
+    (default: the same file)."""
+    mem = mem or Memory()
+    exe = load(mem, EXE_BASE, EXE_PE)
+    lib = load(mem, DLL_BASE, mapped or dll)
+    regions = image_regions(EXE_BASE, EXE, exe) + image_regions(DLL_BASE, path, lib) + list(extra)
+    proc = Process(4242, "app.exe", EXE, regions, [], EXE_BASE, False, mem.read, mem.private_pages)
+    files = {EXE.lower(): EXE_PE, path.lower(): dll}
+    return proc, mem, Context(read_file=lambda p: files[p.lower()])
+
+
+def peak_mb(fn) -> float:
+    tracemalloc.start()
+    try:
+        fn()
+        return tracemalloc.get_traced_memory()[1] / 2**20
+    finally:
+        tracemalloc.stop()
+
+
+class ForgedFileOnDisk(unittest.TestCase):
+    def test_forged_relocation_size_reads_no_more_than_the_file(self):
+        dll = forged(make_pe(b"\x90" * 0x1000, relocs=[0x1010]), DIRS + 5 * 8 + 4, "<I", 64 << 20)
+        self.assertLess(peak_mb(lambda: list(pelib.parse(dll).relocations())), 4)
+        self.assertEqual(list(pelib.parse(dll).relocations()), [(0x1010, 8)])
+
+    def test_forged_section_size_is_cut_to_the_mapped_module(self):
+        dll = make_pe(b"\x90" * 0x1000)
+        proc, mem, ctx = process_with(forged(dll, SECTIONS + 8, "<I", 64 << 20), mapped=dll)
+        mem.write(DLL_BASE + 0x1030, b"\xcc" * 4)
+        found = []
+        self.assertLess(peak_mb(lambda: found.extend(analyze(proc, ctx))), 4)
+        self.assertEqual(rules(found), [("modified-code", "high")])
+
+    def test_delay_import_table_is_read_in_bounded_steps(self):
+        body = bytearray(b"\x41" * 0x1000)
+        for k in range(0, len(body), 32):
+            struct.pack_into("<I", body, k + 16, 0x1000)          # each name table points at non-zero bytes
+        pe = pelib.parse(forged(make_pe(bytes(body)), DIRS + 13 * 8, "<II", 0x1000, len(body)))
+        calls = []
+        mapped = pe.mapped
+        pe.mapped = lambda rva, size: calls.append(size) or mapped(rva, size)
+        self.assertEqual(len(pe.iat_ranges()), len(body) // 32)
+        self.assertLess(len(calls), 1000)                         # was one call per name: 524,416
+
+    def test_many_exports_and_many_changes_stay_fast(self):
+        code = 0x10000
+        proc, mem, ctx = process_with(make_pe(b"\x90" * code, exports={f"F{i}": 0x1000 + i for i in range(60000)}))
+        for k in range(0, code, 9):
+            mem.write(DLL_BASE + 0x1000 + k, b"\xcc")
+        started = time.perf_counter()
+        analyze(proc, ctx)
+        self.assertLess(time.perf_counter() - started, 5)        # was every export scanned per change: 21 s
+
+    def test_only_headers_are_kept_for_files_whose_code_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "setup.exe")
+            with open(path, "wb") as fh:
+                fh.write(make_pe(b"\x90" * 0x1000))
+                fh.truncate(16 << 20)                             # an installer's overlay
+            ctx = Context()
+            self.assertLessEqual(len(ctx.pe(path).data), 0x1000)
+            self.assertEqual(len(ctx.image(path, 0x10000).data), 0x10000)
+
+
+class ForgedProcessMemory(unittest.TestCase):
+    def stacks(self, ranges, values=b"", extra=()):
+        """Threads whose TEBs name the given (limit, top) stack ranges; the stacks hold `values`. HEAP is 64 KB
+        of private RX memory with no call instruction in it."""
+        mem = CountingMemory()
+        threads = []
+        for i, (limit, top) in enumerate(ranges):
+            teb = 0x30000000 + i * 0x1000
+            mem.put(teb, struct.pack("<QQQ", 0, top, limit))
+            if limit not in mem.blocks:
+                mem.put(limit, values.ljust(top - limit, b"\0"))
+            threads.append(Thread(100 + i, DLL_BASE + 0x1000, teb))
+        mem.put(HEAP, b"\x90" * 0x10000)
+        extra = [Region(HEAP, 0x10000, HEAP, RX, RX, MEM_PRIVATE), *extra]
+        proc, _, ctx = make_process(mem, extra=extra, threads=threads)
+        return proc, mem, analyze(proc, ctx)
+
+    def test_stack_reads_stop_at_the_process_budget(self):
+        mb = 1 << 20
+        proc, mem, _ = self.stacks([(0x100000000 + i * mb, 0x100000000 + (i + 1) * mb) for i in range(24)])
+        self.assertLessEqual(mem.read_bytes, MAX_STACKS + mb)
+        self.assertIn("8 threads not read", proc.limits[0])
+
+    def test_tebs_naming_one_stack_read_it_once(self):
+        proc, mem, _ = self.stacks([(0x100000000, 0x100100000)] * 50)
+        self.assertLess(mem.read_bytes, 2 << 20)
+        self.assertEqual(proc.limits, [])
+
+    def test_checks_for_a_call_are_capped(self):
+        values = struct.pack(f"<{MAX_CALL_READS + 500}Q", *(HEAP + 8 + 2 * i for i in range(MAX_CALL_READS + 500)))
+        proc, mem, _ = self.stacks([(0x100000000, 0x100000000 + 0x10000)], values)
+        self.assertLessEqual(mem.reads.count(7), MAX_CALL_READS)
+        self.assertIn("500 stack values", proc.limits[0])
+
+    def test_masked_code_is_found_after_the_cap(self):
+        # decoys use up the call checks; a return into code made non-executable needs none
+        decoys = [HEAP + 8 + 2 * i for i in range(MAX_CALL_READS + 10)]
+        masked = HEAP + 0x20000 + 0x17
+        values = struct.pack(f"<{len(decoys) + 1}Q", *decoys, masked)
+        sleeping = Region(HEAP + 0x20000, 0x1000, HEAP + 0x20000, RWX, RW, MEM_PRIVATE)
+        proc, _, found = self.stacks([(0x100000000, 0x100000000 + 0x10000)], values, [sleeping])
+        self.assertIn(("stack-return", "critical", masked), [(f.rule, f.severity, f.address) for f in found])
+        self.assertTrue(proc.limits)
+
+    def test_import_slot_into_an_allocation_whose_first_page_is_not_committed(self):
+        exe = forged(EXE_PE, DIRS + 12 * 8, "<II", 0x2000, 0x10)  # an import table over .rdata
+        proc, mem, ctx = make_process(files={EXE.lower(): exe, DLL.lower(): make_pe(b"\x90")})
+        code = HEAP + 0x1000                                      # the allocation starts at HEAP, reserved only
+        mem.put(code, b"\xc3" * 0x1000)
+        mem.write(EXE_BASE + 0x2000, code.to_bytes(8, "little"))
+        proc.regions.append(Region(code, 0x1000, HEAP, RX, RX, MEM_PRIVATE))
+        found = analyze(proc, ctx)
+        self.assertEqual(rules(found), [("iat-hook", "critical")])
+        self.assertIn("RX memory", found[0].detail)
+
+
+class SecurityProductHooks(unittest.TestCase):
+    def test_a_thread_inside_a_hooked_function_is_reported_with_the_hook(self):
+        # a product's hook: jmp to a private stub that calls into the product's DLL (here the program itself);
+        # a thread waiting inside the hooked function returns into that stub
+        mem = Memory()
+        stub_at = DLL_BASE - 0x100000
+        stub = b"\xff\x25\x00\x00\x00\x00" + (EXE_BASE + 0x1000).to_bytes(8, "little") + b"\x90\x90\xff\xd0"
+        mem.put(stub_at, stub.ljust(0x1000, b"\0"))
+        mem.put(0x30000000, struct.pack("<QQQ", 0, 0x31002000, 0x31000000))
+        mem.put(0x31000000, struct.pack("<Q", stub_at + len(stub)).ljust(0x2000, b"\0"))
+        proc, mem, ctx = make_process(mem, extra=[Region(stub_at, 0x1000, stub_at, RX, RX, MEM_PRIVATE)],
+                                      threads=[Thread(9, DLL_BASE + 0x1000, 0x30000000)])
+        mem.write(DLL_BASE + 0x1000, b"\xe9" + struct.pack("<i", stub_at - (DLL_BASE + 0x1005)))
+        self.assertEqual(rules(analyze(proc, ctx)), [("inline-hook", "low")])
+
+
+class Evidence(unittest.TestCase):
+    def test_every_finding_carries_evidence(self):
+        mem = Memory()
+        mem.put(HEAP, make_pe(b"\xc3"))
+        proc, _, ctx = make_process(mem, extra=[Region(HEAP, 0x3000, HEAP, RX, RX, MEM_PRIVATE)],
+                                    threads=[Thread(7, HEAP + 0x10)])
+        found = analyze(proc, ctx)
+        self.assertEqual(rules(found), [("pe-in-memory", "critical"), ("thread-start", "critical")])
+        self.assertEqual(found[0].evidence["pe_header"], "MZ and PE signature")
+        self.assertEqual(found[1].evidence["threads"], [7])
+        self.assertEqual(found[1].evidence["allocation"], f"{HEAP:#x}")
+        self.assertNotIn("lowered_by", found[1].evidence)
+        json.dumps([f.to_dict() for f in found])
+
+    def test_a_lowered_severity_says_why(self):
+        mem = Memory()
+        mem.put(HEAP, b"\x90" * 0x1000)
+        rwx = [Region(HEAP, 0x1000, HEAP, RWX, RWX, MEM_PRIVATE)]
+        by_name = analyze(*make_process(mem, extra=rwx, name="node.exe")[::2])
+        self.assertEqual(rules(by_name), [("unbacked-exec", "info")])
+        self.assertIn("named node.exe (nothing else", by_name[0].evidence["lowered_by"])
+        clr = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"
+        engine = Region(0x7FFB00000000, 0x1000, 0x7FFB00000000, 0x80, 0x02, MEM_IMAGE, clr)
+        from test_analyze import DLL_PE
+        proc, _, ctx = make_process(mem, extra=rwx + [engine],
+                                    files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE, clr.lower(): DLL_PE})
+        self.assertIn("clrjit.dll is loaded", analyze(proc, ctx)[0].evidence["lowered_by"])
+
+
+class Output(unittest.TestCase):
+    def test_names_from_a_process_cannot_drive_the_terminal(self):
+        path = "C:\\app\\evil" + chr(0x202E) + "lld.exe"
+        dll = make_pe(b"\x90" * 64, exports={"Do\x1b[2J\nFAKE LINE": 0x1000})
+        proc, mem, ctx = process_with(dll, path=path, extra=[Region(HEAP, 0x1000, HEAP, RX, RX, MEM_PRIVATE)])
+        mem.put(HEAP, b"\xc3" * 0x1000)
+        mem.write(DLL_BASE + 0x1000, b"\xff\x25\x00\x00\x00\x00" + HEAP.to_bytes(8, "little"))
+        proc.name, proc.path = "x" + chr(0x202E) + "txt.exe", path
+        out = render([(proc, analyze(proc, ctx))], 0, 0.0, "low", False)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn(chr(0x202E), out)
+        self.assertFalse(any(line.startswith("FAKE LINE") for line in out.splitlines()))
+        self.assertIn("Do\\x1b[2J\\x0aFAKE LINE", out)
+        self.assertIn("\\u202e", out)
+
+    def test_a_limit_is_printed_for_a_process_without_findings(self):
+        proc, _, ctx = make_process()
+        proc.limits.append("stacks of 3 threads not read")
+        out = render([(proc, analyze(proc, ctx))], 0, 0.0, "low", False)
+        self.assertIn("incomplete: stacks of 3 threads not read", out)
+        self.assertIn("1 process not examined in full", out)
+
+    def test_dump_names_stay_in_the_folder(self):
+        mem = Memory()
+        mem.put(HEAP, make_pe(b"\xc3"))
+        proc, _, ctx = make_process(mem, extra=[Region(HEAP, 0x3000, HEAP, RX, RX, MEM_PRIVATE)],
+                                    threads=[Thread(7, HEAP + 0x10)], name="notes.txt:evil.exe")
+        with tempfile.TemporaryDirectory() as d:
+            written = dump(proc, analyze(proc, ctx), d)
+            self.assertEqual(len(written), 1)                     # pe-in-memory and thread-start: one block, one file
+            self.assertEqual(os.listdir(d), [os.path.basename(written[0])])
+            self.assertTrue(os.listdir(d)[0].startswith("notes.txt_evil.exe_4242_"))
+
+    def test_no_invisible_or_bidi_characters_in_the_source(self):
+        for path in list((ROOT / "ghosthunter").glob("*.py")) + list((ROOT / "tests").glob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            bad = [c for c in text if ord(c) in (0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF) or 0x202A <= ord(c) <= 0x202E
+                   or 0x2066 <= ord(c) <= 0x2069]
+            self.assertEqual(bad, [], path.name)
+
+
+@unittest.skipUnless(sys.platform == "win32", "live tests need Windows")
+class LiveCli(unittest.TestCase):
+    def spawn(self, mode="clean"):
+        p = subprocess.Popen([sys.executable, str(TARGET), mode], stdout=subprocess.PIPE, text=True)
+
+        def stop():
+            p.kill()
+            p.wait()
+            p.stdout.close()
+        self.addCleanup(stop)
+        self.assertEqual(p.stdout.readline().split()[:1], ["ready"])
+        return p
+
+    def main_json(self, argv):
+        import contextlib
+        import io
+        from ghosthunter import cli
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main(argv + ["--json"])
+        return code, json.loads(out.getvalue())
+
+    def test_one_failing_process_does_not_end_the_scan(self):
+        from unittest import mock
+        from ghosthunter import analyze as analysis
+        a, b = self.spawn(), self.spawn("thread")
+        real = analysis.analyze
+
+        def fails_for_a(proc, ctx=None):
+            if proc.pid == a.pid:
+                raise struct.error("unpack requires a buffer of 8 bytes")
+            return real(proc, ctx)
+        with mock.patch.object(analysis, "analyze", fails_for_a):
+            code, report = self.main_json(["--pid", str(a.pid), "--pid", str(b.pid)])
+        procs = {p["pid"]: p for p in report["processes"]}
+        self.assertEqual(code, 1)
+        self.assertFalse(procs[a.pid]["complete"])
+        self.assertIn("analysis stopped: error", procs[a.pid]["limits"][0])
+        self.assertIn("thread-start", [f["rule"] for f in procs[b.pid]["findings"]])
+
+    def test_a_process_that_exits_is_reported(self):
+        from unittest import mock
+        from ghosthunter import analyze as analysis
+        from ghosthunter import collect
+        live, dying = self.spawn(), self.spawn()
+        listed = collect.list_processes()
+        gone = max(pid for pid, _, _ in listed) + 400000              # listed, but gone before it is opened
+        real = analysis.analyze
+
+        def exits_while_scanned(proc, ctx=None):
+            if proc.pid == dying.pid:
+                dying.kill()
+                dying.wait()
+            return real(proc, ctx)
+        with mock.patch.object(analysis, "analyze", exits_while_scanned), \
+                mock.patch.object(collect, "list_processes", lambda: listed + [(gone, "gone.exe", 0)]):
+            _, report = self.main_json(["--pid", str(live.pid), "--pid", str(gone), "--pid", str(dying.pid)])
+        self.assertEqual(report["exited"], 1)
+        procs = {p["pid"]: p for p in report["processes"]}
+        self.assertTrue(procs[live.pid]["complete"])
+        self.assertEqual(procs[dying.pid]["limits"], ["the process exited during the scan"])
+
+    def test_json_keeps_every_earlier_key(self):
+        p = self.spawn("thread")
+        _, report = self.main_json(["--pid", str(p.pid)])
+        self.assertLessEqual({"version", "skipped", "processes"}, set(report))
+        self.assertLessEqual({"pid", "name", "path", "wow64", "findings"}, set(report["processes"][0]))
+        self.assertLessEqual({"rule", "severity", "title", "detail", "address", "size", "preview", "technique"},
+                             set(report["processes"][0]["findings"][0]))
+        self.assertEqual(report["schema_version"], 2)
+
+    def test_handles_are_closed(self):
+        import ctypes
+        from ctypes import wintypes as W
+        from ghosthunter import collect
+        from ghosthunter.analyze import analyze as run
+        k32 = ctypes.WinDLL("kernel32")
+        k32.GetCurrentProcess.restype = W.HANDLE
+        k32.GetProcessHandleCount.argtypes = [W.HANDLE, ctypes.POINTER(W.DWORD)]
+
+        def handles():
+            n = W.DWORD()
+            k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(n))
+            return n.value
+        p = self.spawn("sleeper")
+        proc, lp = collect.snapshot(p.pid)
+        with lp:
+            run(proc)
+        before = handles()
+        for _ in range(20):
+            proc, lp = collect.snapshot(p.pid)
+            with lp:
+                run(proc)
+        self.assertLessEqual(handles(), before + 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

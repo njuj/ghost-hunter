@@ -6,8 +6,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
+import unicodedata
 
 from . import __version__
 from .model import RANK, SEVERITIES, Finding, Process
@@ -46,7 +48,15 @@ def _hex(b: bytes) -> str:
     return " ".join(f"{x:02x}" for x in b[:16])
 
 
-def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: float, min_sev: str, color: bool) -> str:
+def clean(text: str) -> str:
+    """Text that came from a process (its name, module paths, export names), safe to print: control, bidi and
+    line-separator characters are shown escaped, so they cannot move the cursor, add a line or reverse a name."""
+    return "".join((f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}")
+                   if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in text)
+
+
+def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: float, min_sev: str, color: bool,
+           exited: int = 0) -> str:
     paint = _ansi(color)
     lines = [paint(f" ghost-hunter v{__version__}", "1;36") +
              paint(f"  ·  {len(results)} processes  ·  {elapsed:.1f}s", "2"), ""]
@@ -65,29 +75,36 @@ def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: 
         for k in sorted(shown_wide, key=lambda k: (RANK[k[1]], -len(seen[k]))):
             f = seen[k][0][1]
             n = len({p.pid for p, _ in seen[k]})
-            lines.append(f"   {paint(f'{ICON[f.severity]} {f.severity.upper():<8}', COLOR[f.severity])} {f.title}"
+            lines.append(f"   {paint(f'{ICON[f.severity]} {f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
                          + paint(f"  in {n} processes", "2"))
-            lines.append(paint(f"              └ {f.detail}", "2"))
+            lines.append(paint(f"              └ {clean(f.detail)}", "2"))
         lines.append("")
     for proc, findings in results:
         for f in findings:
             counts[f.severity] += 1
         shown = [f for f in findings if RANK[f.severity] <= RANK[min_sev] and (f.rule, f.severity, f.title) not in wide]
-        if not shown:
+        if not shown and not proc.limits:
             continue
         arch = " (32-bit)" if proc.wow64 else ""
-        lines.append(paint(f" {proc.name}", "1") + paint(f"  pid {proc.pid}{arch}  {proc.path or ''}", "2"))
+        lines.append(paint(f" {clean(proc.name)}", "1") + paint(f"  pid {proc.pid}{arch}  {clean(proc.path or '')}", "2"))
         for f in shown:
             where = f"  {f.address:#x}" if f.address is not None else ""
             tech = f"  {f.technique}" if f.technique else ""
-            lines.append(f"   {paint(f'{ICON[f.severity]} {f.severity.upper():<8}', COLOR[f.severity])} {f.title}"
+            lines.append(f"   {paint(f'{ICON[f.severity]} {f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
                          + paint(where + tech, "2"))
-            lines.append(paint(f"              └ {f.detail}", "2"))
+            lines.append(paint(f"              └ {clean(f.detail)}", "2"))
             if f.preview and RANK[f.severity] <= RANK["high"]:
                 lines.append(paint(f"                {_hex(f.preview)}", "35"))
+        for limit in proc.limits:
+            lines.append(paint(f"   incomplete: {clean(limit)}", "33"))
         lines.append("")
-    if skipped:
-        lines.append(paint(f" {skipped} processes could not be opened (protected processes; without administrator rights, also other users' and system processes)", "2"))
+    if skipped - exited:
+        lines.append(paint(f" {skipped - exited} processes could not be opened (protected processes; without administrator rights, also other users' and system processes)", "2"))
+    if exited:
+        lines.append(paint(f" {exited} processes exited before they could be opened", "2"))
+    incomplete = sum(1 for p, _ in results if p.limits)
+    if incomplete:
+        lines.append(paint(f" {incomplete} process{'es' if incomplete > 1 else ''} not examined in full: see 'incomplete' above", "33"))
     summary = "  ·  ".join(f"{counts[s]} {s}" for s in SEVERITIES if counts[s]) or "nothing injected found"
     lines.append(paint(f" {summary}", "1"))
     return "\n".join(lines) + "\n"
@@ -95,14 +112,19 @@ def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: 
 
 def dump(proc: Process, findings: list[Finding], folder: str) -> list[str]:
     os.makedirs(folder, exist_ok=True)
-    written = []
+    written, done = [], set()
+    name = re.sub(r"[^\w.-]", "_", proc.name)            # a process name can hold ':' (an alternate data stream)
     for f in findings:
         if f.address is None or not f.size or RANK[f.severity] > RANK["high"] or f.rule in ("modified-code",):
             continue
         r = proc.region_at(f.address)
+        start = f.address if r is None else r.alloc_base
         size = min(f.size, 64 << 20)
-        data = proc.read(f.address if r is None else r.alloc_base, size)
-        path = os.path.join(folder, f"{proc.name}_{proc.pid}_{f.address:#x}_{f.rule}.bin")
+        if (start, size) in done:                         # pe-in-memory, shellcode and thread-start can share one block
+            continue
+        done.add((start, size))
+        data = proc.read(start, size)
+        path = os.path.join(folder, f"{name}_{proc.pid}_{f.address:#x}_{f.rule}.bin")
         with open(path, "wb") as fh:
             fh.write(data)
         written.append(path)
@@ -129,12 +151,13 @@ def main(argv: list[str] | None = None) -> int:
     targets = [(pid, name) for pid, name, _ in collect.list_processes()
                if pid not in (0, 4) and pid != os.getpid()
                and (not args.pid and not names or pid in args.pid or name.lower() in names)]
-    results, skipped, dumped = [], 0, []
+    results, skipped, exited, dumped = [], 0, 0, []
     for pid, name in targets:
         try:
             proc, lp = collect.snapshot(pid, name, threads)
-        except OSError:
+        except OSError as e:
             skipped += 1
+            exited += e.errno == collect.ERROR_INVALID_PARAMETER     # the pid is gone
             continue
         with lp:
             try:
@@ -142,6 +165,11 @@ def main(argv: list[str] | None = None) -> int:
             except OSError:
                 skipped += 1
                 continue
+            except Exception as e:                        # one process's memory must not end the scan of the others
+                findings = []
+                proc.limits.append(f"analysis stopped: {type(e).__name__}: {e}")
+            if lp.exited():
+                proc.limits.append("the process exited during the scan")
             if args.dump:
                 dumped += dump(proc, findings, args.dump)
         results.append((proc, findings))
@@ -150,12 +178,12 @@ def main(argv: list[str] | None = None) -> int:
         print("ghost-hunter: no matching process could be opened", file=sys.stderr)
         return 2
     if args.json:
-        print(json.dumps({"version": __version__, "skipped": skipped, "processes": [
-            {"pid": p.pid, "name": p.name, "path": p.path, "wow64": p.wow64,
+        print(json.dumps({"version": __version__, "schema_version": 2, "skipped": skipped, "exited": exited, "processes": [
+            {"pid": p.pid, "name": p.name, "path": p.path, "wow64": p.wow64, "complete": not p.limits, "limits": p.limits,
              "findings": [f.to_dict() for f in fs]} for p, fs in results]}, indent=2))
     else:
         color = not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ
-        sys.stdout.write(render(results, skipped, elapsed, args.min_severity, color))
+        sys.stdout.write(render(results, skipped, elapsed, args.min_severity, color, exited))
         if dumped:
             print(f" dumped {len(dumped)} region(s) to {args.dump}")
     worst = min((RANK[f.severity] for _, fs in results for f in fs), default=99)

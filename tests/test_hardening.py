@@ -187,6 +187,30 @@ class SecurityProductHooks(unittest.TestCase):
         self.assertEqual(rules(analyze(proc, ctx)), [("inline-hook", "low")])
 
 
+class JitHosts(unittest.TestCase):
+    def masked(self, value: int, name: str):
+        """A thread whose stack holds `value`, pointing into memory allocated RWX and now RW (.NET's heaps look
+        like this, and so does a sleep-masked implant)."""
+        mem = Memory()
+        mem.put(0x30000000, struct.pack("<QQQ", 0, 0x31002000, 0x31000000))
+        mem.put(0x31000000, struct.pack("<Q", value).ljust(0x2000, b"\0"))
+        mem.put(HEAP, b"\0" * 0x1000)
+        proc, _, ctx = make_process(mem, extra=[Region(HEAP, 0x1000, HEAP, RWX, RW, MEM_PRIVATE)],
+                                    threads=[Thread(5, DLL_BASE + 0x1000, 0x30000000)], name=name)
+        return [f for f in analyze(proc, ctx) if f.rule == "stack-return"]
+
+    def test_aligned_pointers_into_a_jit_heap_are_not_sleeping_code(self):
+        self.assertEqual(self.masked(HEAP + 0x40, "dotnet.exe"), [])
+
+    def test_a_return_address_in_a_jit_host_is_low_and_says_why(self):
+        found = self.masked(HEAP + 0x17, "dotnet.exe")
+        self.assertEqual(rules(found), [("stack-return", "low")])
+        self.assertIn("JIT engine", found[0].evidence["lowered_by"])
+
+    def test_outside_a_jit_host_any_value_is_critical(self):
+        self.assertEqual(rules(self.masked(HEAP + 0x40, "app.exe")), [("stack-return", "critical")])
+
+
 class Evidence(unittest.TestCase):
     def test_every_finding_carries_evidence(self):
         mem = Memory()

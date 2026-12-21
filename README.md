@@ -93,7 +93,7 @@ I ran it on my everyday Windows 11 PC, without administrator rights. It opened 8
 - **Medium, attributed:** Windhawk theme mods hooking 38 functions in nearly every process, RivaTuner's overlay hooking `dxgi.dll`, and Discord's voice module hooking thread APIs.
 - **Low:** Chrome, Discord and Claude (all Chromium) hooking their own `ntdll`. That is Chromium's sandbox.
 
-On a clean machine, as administrator, the picture is quiet. CI scans every process on GitHub's Windows runner: 130 processes in 16 seconds, **0 critical, 0 high, 0 medium** (7 low and 14 info, all JIT and runtime memory).
+On a clean machine, as administrator, the picture is quiet. CI scans every process on GitHub's Windows runner: 130 processes in 16 seconds, **0 critical, 0 high, 0 medium** (7 low and 14 info, all JIT and runtime memory). That was before the stack check: with 0.2.0 the same scan gave 172 `medium` "sleeping code" findings, all in the runner's own two .NET processes. .NET keeps data in pages it reserved as executable, and pointers to that data were taken for return addresses. In 0.3.0 a JIT host's pointer-aligned values are not taken as return addresses into such memory, and what remains is `low`.
 
 The stack check was tested the same way: 107 processes on the same PC gave **0 critical, 0 high, 0 medium**. It reported 22 `info` findings, all in JIT engines (Chrome, Discord, Obsidian, PowerShell), where returning into generated code is normal.
 
@@ -105,10 +105,10 @@ The first version reported 1,324 criticals on my PC. Following the trampolines a
 python -m unittest discover -s tests -v
 ```
 
-There are 57 tests:
+There are 60 tests:
 
 - **On any OS:** the analysis runs on made-up process snapshots. This covers each check, plus the normal cases it must leave alone: relocated DLLs, threads starting in modules, JIT memory, data pointers in code sections, a program hooking itself, and heap pointers or call-less values on a stack.
-- **Hostile input** ([`tests/test_hardening.py`](tests/test_hardening.py)): DLL files whose sizes, relocation and delay-import tables were forged, threads whose stack bounds name one stack many times or far too much memory, an import slot into an allocation whose first page was never committed, escape sequences in export names, module paths and process names, and a security product's hook that a thread is waiting inside. Each of these tests fails on 0.2.0.
+- **Hostile input** ([`tests/test_hardening.py`](tests/test_hardening.py)): DLL files whose sizes, relocation and delay-import tables were forged, threads whose stack bounds name one stack many times or far too much memory, an import slot into an allocation whose first page was never committed, escape sequences in export names, module paths and process names, a security product's hook that a thread is waiting inside, and pointers into a JIT engine's heaps. Each of these tests fails on 0.2.0, apart from three guards (handles are closed, no invisible characters in the source, masked code outside JIT hosts stays critical).
 - **Live, on Windows** (in CI on GitHub's Windows runners): [`tests/target.py`](tests/target.py) starts a harmless Python process. It plants exactly one artefact in **itself**: a suspended thread on a `ret` instruction, a tiny PE in private memory, a `jmp` written over `Beep` (which it never calls), a rewritten import slot, or 12 KB of `int3` over a copy of `dbghelp.dll` that it maps without running. Two targets run a 32-byte stub that only calls `SleepEx(INFINITE)` from a normal Python thread; one of them then XORs the stub and makes it non-executable, the way a sleep-masking implant does. ghost-hunter must find exactly that, at the right address, and nothing serious in a clean process.
 
 ## Safety and limits
@@ -134,9 +134,10 @@ There are 57 tests:
 - **Paged-out code pages are not compared.** `QueryWorkingSetEx` only reports resident pages, which in practice are the ones being executed.
 - **Exception-handler and hardware-breakpoint hooks are not detected.** Neither are hooks that use instructions other than the common jump forms; those are still reported as modified code.
 - **Only changed pages are compared.** Code pages still shared with the image section are taken as clean, so an image whose file was rewritten after it was mapped (herpaderping) is not detected, and changed pages are compared with that rewritten file.
-- **JIT hosts are recognised, not proven.** A process counts as one when it loads a JIT engine, has V8's files next to it, or is named like one (`node.exe`, `java.exe`…). Malware that takes such a name or loads such a DLL gets JIT-level severities for executable memory and stack returns; the evidence names the reason.
+- **JIT hosts are recognised, not proven.** A process counts as one when it loads a JIT engine, has V8's files next to it, or is named like one (`node.exe`, `java.exe`…). Malware that takes such a name or loads such a DLL gets JIT-level severities for executable memory and stack returns; the evidence names the reason. In a JIT host, a sleep-masked return address that happens to be 8-byte aligned is skipped as a pointer (about one return address in eight is), and the others are `low`.
 - **Security products that hook through code of their own** (not a plain jump into their DLL) are reported as hooks into memory no file stands behind, like the ASUS case above. A thread waiting inside a hook whose stub leads into a DLL is reported with the hook, not again as a stack return.
 - **A thread whose start address is no longer mapped is not reported**, as in 0.2.0.
+- **The memory map is read in full.** A process can make it as long as its committed memory allows; 250,000 regions (1 GB committed) took 4.4 s and 75 MB to scan.
 
 ## Layout
 

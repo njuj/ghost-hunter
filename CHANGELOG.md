@@ -41,6 +41,11 @@ measured on 0.2.0 and on this release.
 - A thread waiting inside a function hooked by a security product, whose stub calls into the
   product's DLL, was reported as a critical `stack-return` next to the hook's own `medium` or `low`
   finding. It is now reported with the hook. Returns into code made non-executable are always kept.
+- JIT hosts: GitHub's Windows runner gave 172 `medium` "sleeping code hidden as non-executable memory"
+  findings with 0.2.0, all in its two .NET processes; 155 of the 172 addresses were 8-byte aligned. .NET
+  keeps data in pages it reserved as executable, so a pointer to that data looked like a way back into
+  masked code. In a JIT host, aligned values are now not taken as return addresses into such memory,
+  and the rest are `low` (was `medium`). Outside JIT hosts nothing changed: such a return is critical.
 - Every finding carries `evidence`: the allocation and its protections, the threads, the hooked
   functions and where they lead, the bytes changed. When a severity was lowered, `lowered_by` says why:
   which JIT engine is loaded, the Chromium sandbox pattern, a hook leading into a DLL or the program
@@ -64,7 +69,11 @@ measured on 0.2.0 and on this release.
   incomplete, but return addresses past the budget are not looked at. Threads with more than 1 MB of
   committed stack are still skipped, as in 0.2.0.
 - A process named like a JIT host, or one that loads a JIT engine, gets JIT-level severities for
-  executable memory and stack returns. The evidence names the reason; it is not proof.
+  executable memory and stack returns. The evidence names the reason; it is not proof. In such a
+  process a sleep-masked implant whose return address is 8-byte aligned is missed, and one that is not
+  is `low`.
+- The memory map is read in full: a process can make it as long as its committed memory allows
+  (250,000 regions, 1 GB committed, took 4.4 s and 75 MB to scan).
 - Changed code in a file larger than 512 MB is not compared; this is listed as a limit.
 - A thread whose start address is no longer mapped is not reported, as in 0.2.0.
 - The time limits in the tests are generous wall-clock bounds (5 s for a case that took 21 s on

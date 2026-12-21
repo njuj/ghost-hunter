@@ -571,6 +571,8 @@ def check_stacks(proc: Process, jit: str) -> list[Finding]:
                 continue                                # a return address always follows a call, never starts a block
             if not (r.executable or r.alloc_protect & EXECUTABLE):
                 continue                                # a pointer to data, not a way back into code
+            if jit and not r.executable and v % 8 == 0:
+                continue                                # .NET keeps data in RWX-reserved pages: aligned values are object pointers
             if r.executable:
                 if v not in called:
                     if len(called) == MAX_CALL_READS:
@@ -596,7 +598,7 @@ def check_stacks(proc: Process, jit: str) -> list[Finding]:
               **({"lowered_by": f"JIT engine: {jit}"} if jit else {})}
         if h["masked"]:
             findings.append(Finding(
-                "stack-return", "medium" if jit else "critical", "Sleeping code hidden as non-executable memory",
+                "stack-return", "low" if jit else "critical", "Sleeping code hidden as non-executable memory",
                 f"{who} will return to {h['ret']:#x}, in private {prot_name(r.protect)} memory that was allocated "
                 f"{prot_name(r.alloc_protect)}: the code was made non-executable while it waits, the way sleep-masking "
                 f"implants (Ekko, Foliage, Cobalt Strike sleep mask) hide from memory scanners",

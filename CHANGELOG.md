@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.1
+
+### Output
+- Text output: the severity symbols (heavy X, warning sign, bullet, middle dot) are gone; the severity word
+  carries the result, and detail lines move two columns left to stay aligned. JSON output is unchanged.
+
 ## 0.3.0
 
 A scanned process controls its own memory, its TEBs and PEB, the names of its modules, and sometimes

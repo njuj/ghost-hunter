@@ -20,30 +20,30 @@ $ ghost-hunter --pid 14120 --pid 11968 --pid 12768 --pid 20704
  ghost-hunter v0.2.0  ·  4 processes  ·  0.4s
 
  python.exe  pid 14120
-   ✖ CRITICAL 1 thread started in memory no file stands behind  0x21052f30000  T1055
-              └ thread 8224 began in private RX memory at 0x21052f30000 (4,096 bytes): code injected and
-                started with CreateRemoteThread or a similar call
-                c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3
+   CRITICAL 1 thread started in memory no file stands behind  0x21052f30000  T1055
+            └ thread 8224 began in private RX memory at 0x21052f30000 (4,096 bytes): code injected and
+              started with CreateRemoteThread or a similar call
+              c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3 c3
 
  python.exe  pid 11968
-   ✖ CRITICAL 1 function hooked into memory no file stands behind  0x7ffb4010f980  T1055
-              └ kernel32.dll!Beep now jump to private memory at 0x21dd7880000: injected code runs before
-                the real function
-                ff 25 00 00 00 00 00 00 88 d7 1d 02 00 00 e8 21
+   CRITICAL 1 function hooked into memory no file stands behind  0x7ffb4010f980  T1055
+            └ kernel32.dll!Beep now jump to private memory at 0x21dd7880000: injected code runs before
+              the real function
+              ff 25 00 00 00 00 00 00 88 d7 1d 02 00 00 e8 21
 
  python.exe  pid 12768
-   ✖ CRITICAL 1 thread running code no file stands behind  0x22e42370017  T1055
-              └ thread 6360 will return to 0x22e42370017, right after a call instruction in private RX
-                memory: injected code is on the call stack even though the thread started inside a real
-                module
-                ff ff 31 d2 48 b8 30 71 11 40 fb 7f 00 00 ff d0
+   CRITICAL 1 thread running code no file stands behind  0x22e42370017  T1055
+            └ thread 6360 will return to 0x22e42370017, right after a call instruction in private RX
+              memory: injected code is on the call stack even though the thread started inside a real
+              module
+              ff ff 31 d2 48 b8 30 71 11 40 fb 7f 00 00 ff d0
 
  python.exe  pid 20704
-   ✖ CRITICAL Sleeping code hidden as non-executable memory  0x17662940017  T1055
-              └ thread 4084 will return to 0x17662940017, in private RW memory that was allocated RWX:
-                the code was made non-executable while it waits, the way sleep-masking implants (Ekko,
-                Foliage, Cobalt Strike sleep mask) hide from memory scanners
-                12 d9 b6 72 e3 a5 a5 a5 a5 6b 88 12 e2 6a 2b 4b
+   CRITICAL Sleeping code hidden as non-executable memory  0x17662940017  T1055
+            └ thread 4084 will return to 0x17662940017, in private RW memory that was allocated RWX:
+              the code was made non-executable while it waits, the way sleep-masking implants (Ekko,
+              Foliage, Cobalt Strike sleep mask) hide from memory scanners
+              12 d9 b6 72 e3 a5 a5 a5 a5 6b 88 12 e2 6a 2b 4b
 
  4 critical
 ```

@@ -14,7 +14,6 @@ import unicodedata
 from . import __version__
 from .model import RANK, SEVERITIES, Finding, Process
 
-ICON = {"critical": "✖", "high": "✖", "medium": "⚠", "low": "•", "info": "·"}
 COLOR = {"critical": "1;31", "high": "31", "medium": "33", "low": "36", "info": "2"}
 
 
@@ -75,9 +74,9 @@ def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: 
         for k in sorted(shown_wide, key=lambda k: (RANK[k[1]], -len(seen[k]))):
             f = seen[k][0][1]
             n = len({p.pid for p, _ in seen[k]})
-            lines.append(f"   {paint(f'{ICON[f.severity]} {f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
+            lines.append(f"   {paint(f'{f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
                          + paint(f"  in {n} processes", "2"))
-            lines.append(paint(f"              └ {clean(f.detail)}", "2"))
+            lines.append(paint(f"            └ {clean(f.detail)}", "2"))
         lines.append("")
     for proc, findings in results:
         for f in findings:
@@ -90,11 +89,11 @@ def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: 
         for f in shown:
             where = f"  {f.address:#x}" if f.address is not None else ""
             tech = f"  {f.technique}" if f.technique else ""
-            lines.append(f"   {paint(f'{ICON[f.severity]} {f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
+            lines.append(f"   {paint(f'{f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
                          + paint(where + tech, "2"))
-            lines.append(paint(f"              └ {clean(f.detail)}", "2"))
+            lines.append(paint(f"            └ {clean(f.detail)}", "2"))
             if f.preview and RANK[f.severity] <= RANK["high"]:
-                lines.append(paint(f"                {_hex(f.preview)}", "35"))
+                lines.append(paint(f"              {_hex(f.preview)}", "35"))
         for limit in proc.limits:
             lines.append(paint(f"   incomplete: {clean(limit)}", "33"))
         lines.append("")

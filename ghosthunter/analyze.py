@@ -181,7 +181,7 @@ def _norm(p: str | None) -> str:
     return ntpath.normcase(ntpath.normpath(p)) if p else ""
 
 
-# ── the checks ───────────────────────────────────────────────────────────────
+# the checks
 
 def check_hollowing(proc: Process) -> list[Finding]:
     if not proc.image_base or not proc.path:                   # minimal processes (Registry, MemCompression) have no PEB image

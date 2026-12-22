@@ -281,12 +281,23 @@ def check_private_code(proc: Process, jit: str, trampolines: dict[int, str] | No
     return findings
 
 
+_BLOCK = 4096
+
+
 def _diff_runs(a: bytes, b: bytes, skip: list[tuple[int, int]], offset: int) -> list[tuple[int, int]]:
     """[(start, end)] where a and b differ, outside the skip ranges (offsets relative to the section)."""
     runs: list[tuple[int, int]] = []
     i, n = 0, min(len(a), len(b))
     while i < n:
-        if a[i] != b[i] and not any(lo <= offset + i < hi for lo, hi in skip):
+        if a[i] == b[i]:
+            # equal stretches are skipped a block at a time: a module's code is mostly unchanged
+            while i + _BLOCK <= n and a[i:i + _BLOCK] == b[i:i + _BLOCK]:
+                i += _BLOCK
+            while i < n and a[i] == b[i]:
+                i += 1
+            if i >= n:
+                break
+        if not any(lo <= offset + i < hi for lo, hi in skip):
             j = i
             while j < n and (a[j] != b[j] or (j + 1 < n and a[j + 1] != b[j + 1])):
                 j += 1

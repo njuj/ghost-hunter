@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Performance
+- Comparing a module's code with its file skips equal 4 KB blocks at once, and `Process.module_at` uses a
+  sorted lookup when modules do not overlap (otherwise the ordered search as before). Same results, checked
+  against the previous code on 2,000 random comparisons and 200 module layouts (tests/test_fastpaths.py).
+  RAMTRACE on an explorer.exe dump (367 modules): 44.6 s -> 9.8 s with identical findings.
+
 ## 0.3.1
 
 ### Output

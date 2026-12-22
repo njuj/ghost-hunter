@@ -97,7 +97,20 @@ class Process:
                 m.size = max(m.size, r.end - m.base)
         return sorted(mods.values(), key=lambda m: m.base)
 
+    @cached_property
+    def _module_starts(self) -> list[int] | None:
+        """Module bases for a sorted lookup, or None when modules overlap (then the first that contains an address
+        must be found in order)."""
+        mods = self.modules
+        if any(a.base + a.size > b.base for a, b in zip(mods, mods[1:])):
+            return None
+        return [m.base for m in mods]
+
     def module_at(self, addr: int) -> Module | None:
+        starts = self._module_starts
+        if starts is not None:
+            i = bisect.bisect_right(starts, addr) - 1
+            return self.modules[i] if i >= 0 and self.modules[i].contains(addr) else None
         for m in self.modules:
             if m.contains(addr):
                 return m

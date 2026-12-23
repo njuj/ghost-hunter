@@ -41,13 +41,18 @@ def code(ret_off=None, head=b"", size=0x1000):
     return bytes(b)
 
 
-def scan(host, allocs=(), threads=(), stack=(), hooks=()):
+def scan(host, allocs=(), threads=(), stack=(), hooks=(), iat=None):
     """allocs: [(base, alloc_protect, protect, bytes)] private; threads: [(tid, start)] besides thread 5, whose stack
-    holds `stack`; hooks: [(ntdll export, destination)]"""
+    holds `stack`; hooks: [(ntdll export, destination)]; iat: a destination for the program's first import slot"""
     name, path, mods = HOSTS[host]
     mem = Memory()
     nt_pe = make_pe(DLL_CODE, relocs=[0x1010], exports=EXPORTS)
-    regions = image_regions(EXE_BASE, path, load(mem, EXE_BASE, EXE_PE)) + image_regions(NT_BASE, NT, load(mem, NT_BASE, nt_pe))
+    exe_pe = EXE_PE
+    if iat is not None:                          # an import address table over the program's second section
+        exe_pe = bytearray(EXE_PE)
+        struct.pack_into("<II", exe_pe, 0x80 + 24 + 112 + 12 * 8, 0x2000, 0x10)
+        exe_pe = bytes(exe_pe)
+    regions = image_regions(EXE_BASE, path, load(mem, EXE_BASE, exe_pe)) + image_regions(NT_BASE, NT, load(mem, NT_BASE, nt_pe))
     regions += [Region(0x7FFB00000000 + i * 0x100000, 0x1000, 0x7FFB00000000 + i * 0x100000, 0x80, R, MEM_IMAGE, m)
                 for i, m in enumerate(mods)]
     for base, ap, p, data in allocs:
@@ -59,7 +64,9 @@ def scan(host, allocs=(), threads=(), stack=(), hooks=()):
                    EXE_BASE, False, mem.read, mem.private_pages)
     for fn, dest in hooks:
         mem.write(NT_BASE + EXPORTS[fn], b"\xff\x25\x00\x00\x00\x00" + dest.to_bytes(8, "little"))
-    files = {path.lower(): EXE_PE, NT.lower(): nt_pe}
+    if iat is not None:
+        mem.write(EXE_BASE + 0x2000, iat.to_bytes(8, "little"))
+    files = {path.lower(): exe_pe, NT.lower(): nt_pe}
 
     def read(p):
         if p.lower() in files:
@@ -137,6 +144,24 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
                 self.assertEqual(rules(hook), [("inline-hook", "critical")])          # phase 4: low
                 self.assertIn("Chromium: chrome.dll is loaded", hook[0].evidence["not_lowered"])
                 self.assertNotIn("lowered_by", hook[0].evidence)
+
+    def test_a_sandbox_hook_into_an_allocation_an_import_slot_leads_into_is_critical(self):
+        # q5-qa review of unit 01 (M2): the import table was read after the hooks, so this hook stayed low
+        found = scan("chrome", [(A1, RX, RX, code())], hooks=[("NtOpenFile", A1 + 0x40)], iat=A1 + 0x80)
+        self.assertEqual(sorted(rules(found)), [("iat-hook", "critical"), ("inline-hook", "critical")])
+        hook = [f for f in found if f.rule == "inline-hook"][0]
+        self.assertIn("an import slot leads into this allocation (Chromium: chrome.dll", hook.evidence["not_lowered"])
+
+    def test_a_return_into_the_memory_of_a_sandbox_lowered_hook_keeps_the_jit_level(self):
+        # q5-qa review of unit 01 (M3): the hook was low ("expected") and a return after a call into its destination
+        # critical ("injected") on the same memory. The broker's memory is judged as the hook is: phase 4's level
+        found = scan("chrome", [(A1, RX, RX, code(0x105))], hooks=[("NtOpenFile", A1 + 0x40)], stack=[A1 + 0x105])
+        self.assertEqual(sorted(rules(found)), [("inline-hook", "low"), ("stack-return", "info")])
+        ret = [f for f in found if f.rule == "stack-return"][0]
+        self.assertIn("JIT engine", ret.evidence["lowered_by"])
+        # a non-sandbox hook into the same memory: both critical, as before
+        found = scan("chrome", [(A1, RX, RX, code(0x105))], hooks=[("NtWriteVirtualMemory", A1 + 0x40)], stack=[A1 + 0x105])
+        self.assertEqual(sorted(rules(found)), [("inline-hook", "critical"), ("stack-return", "critical")])
 
     def test_controls_the_same_cases_without_a_jit_and_the_sandbox_case_alone(self):
         found = scan("native", [(A1, RX, RX, code())], threads=[(7, A1 + 0x10)])

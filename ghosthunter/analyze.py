@@ -432,8 +432,9 @@ def _pointer(proc: Process, addr: int, size: int) -> int | None:
 
 
 def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, str] | None = None,
-                  marked: dict[int, str] | None = None) -> list[Finding]:
-    """`marked`: suspicious(proc); a hook into one of those allocations is never lowered as Chromium's sandbox."""
+                  marked: dict[int, str] | None = None, sandboxed: dict[int, str] | None = None) -> list[Finding]:
+    """`marked`: suspicious(proc) and the allocations import slots lead into; a hook into one of those allocations is
+    never lowered as Chromium's sandbox. `sandboxed` receives the destinations of the hooks that were (base -> why)."""
     trampolines = {} if trampolines is None else trampolines
     marked = suspicious(proc) if marked is None else marked
     findings: list[Finding] = []
@@ -541,6 +542,8 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
         elif key.startswith("@") and (why := _chromium_sandbox(proc, hs)) and int(key[1:], 16) not in marked:
             # low, not info: malware hiding behind the same pattern still shows up in a normal scan; medium when
             # nothing but a name or two files says this is Chromium
+            if sandboxed is not None:
+                sandboxed[int(key[1:], 16)] = why
             findings.append(Finding("inline-hook", "medium" if why.endswith(CHROMIUM_UNVERIFIED) else "low",
                                     f"{n} redirected by Chromium's sandbox",
                                     f"{names} jump to private memory at {key[1:]}: the sandbox broker routes these "
@@ -732,14 +735,20 @@ def analyze(proc: Process, ctx: Context | None = None) -> list[Finding]:
     jit = is_jit_host(proc)
     trampolines: dict[int, str] = {}
     marked = suspicious(proc)
-    hooks = check_modules(proc, ctx, jit, trampolines, marked)
     imports = check_imports(proc, ctx, trampolines)
+    # an allocation an import slot leads into is not the sandbox broker's: no hook into it is lowered as one
+    sandboxed: dict[int, str] = {}
+    hooks = check_modules(proc, ctx, jit, trampolines, {**{b: "an import slot leads into this allocation"
+                                                           for b, owner in trampolines.items() if not owner}, **marked},
+                          sandboxed)
     findings = check_hollowing(proc) + check_private_code(proc, jit, trampolines) + hooks + imports
     # a thread that started there, or a hook's trampoline that leads into a DLL, is reported once already
     reported = {f.address for f in findings if f.rule == "thread-start"} | {b for b, owner in trampolines.items() if owner}
-    # what a hook or an import slot passes through or lands in is not the JIT engine's either
+    # what a hook or an import slot passes through or lands in is not the JIT engine's either, except the memory of
+    # hooks lowered as Chromium's sandbox: that is the broker's, and a return into it keeps the JIT host's level
     held = {**{b: f"a hook leads through this allocation into {owner}" if owner else
-               "a hook or an import slot leads into this allocation" for b, owner in trampolines.items()}, **marked}
+               "a hook or an import slot leads into this allocation" for b, owner in trampolines.items()
+               if b not in sandboxed}, **marked}
     for f in check_stacks(proc, jit, held):
         r = proc.region_at(f.address)
         if f.severity == "info" or r is None or r.alloc_base not in reported or "non-executable" in f.title:

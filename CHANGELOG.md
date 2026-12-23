@@ -14,6 +14,10 @@
   was marked only while executable, so a sleep-masked one (allocated RWX, now RW) in a genuine JIT host still gave
   a masked return `low`, or no finding for an 8-byte aligned return value. Memory allocated executable is marked
   in either state now.
+- GH-1 (same review, M2 and M3): a Chromium-sandbox hook into an allocation that an import slot also leads into
+  stayed `low`, because the import table was read after the hooks; it is `critical` now. And a return after a
+  call into the destination of a hook lowered as Chromium's sandbox became `critical` ("injected") next to the
+  `low` hook ("expected") on the same memory; that memory keeps the JIT host's level again, as in 0.3.1.
 - A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
   `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
   or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program

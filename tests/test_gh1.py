@@ -163,6 +163,16 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
         found = scan("chrome", [(A1, RX, RX, code(0x105))], hooks=[("NtWriteVirtualMemory", A1 + 0x40)], stack=[A1 + 0x105])
         self.assertEqual(sorted(rules(found)), [("inline-hook", "critical"), ("stack-return", "critical")])
 
+    def test_a_genuine_runtime_dll_in_a_program_from_a_user_folder_lends_only_the_by_name_level(self):
+        # q5-qa INFO-1: evil.exe in Downloads loading the installed clrjit.dll got full JIT trust for its own code
+        HOSTS["evil"] = ("evil.exe", r"C:\Users\v\Downloads\evil.exe",
+                         [r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"])
+        self.addCleanup(HOSTS.pop, "evil")
+        found = scan("evil", [(A2, RX, RX, code(0x205))], stack=[A2 + 0x205])
+        self.assertEqual(sorted(rules(found)), [("stack-return", "medium"), ("unbacked-exec", "low")])  # 03: info, info
+        self.assertIn("is not at an install location and has no CLR header",
+                      [f for f in found if f.rule == "stack-return"][0].evidence["lowered_by"])
+
     def test_controls_the_same_cases_without_a_jit_and_the_sandbox_case_alone(self):
         found = scan("native", [(A1, RX, RX, code())], threads=[(7, A1 + 0x10)])
         self.assertEqual(rules(found), [("thread-start", "critical")])

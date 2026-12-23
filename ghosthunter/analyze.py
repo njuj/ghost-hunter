@@ -130,16 +130,53 @@ def _installed(proc: Process, path: str | None) -> bool:
     return bool(_JIT_HOME.fullmatch(p[3:])) and sum(_normal(m.path) == p for m in proc.modules) <= 1
 
 
+DOTNET_RUNTIMES = {"clr.dll", "clrjit.dll", "coreclr.dll", "mscorwks.dll"}
+
+
+def _managed(proc: Process) -> str:
+    """An image with a CLR header (data directory 14, read from memory) that is the program, or lies in the
+    program's folder (a .NET app started by its apphost maps its own assembly as an image there), or ''."""
+    exe = _normal(proc.path)
+    if not exe:
+        return ""
+    folder = ntpath.dirname(exe)
+    for m in proc.modules:
+        p = _normal(m.path)
+        if p != exe and ntpath.dirname(p) != folder:
+            continue
+        try:
+            pe = pelib.parse(proc.read(m.base, 0x1000))
+        except (pelib.PEError, struct.error):
+            continue
+        if len(pe.dirs) > 14 and pe.dirs[14][1]:
+            return f"{m.name} has a CLR header"
+    return ""
+
+
+def _program_uses(proc: Process, engine: str) -> str:
+    """Why the program itself is one that runs `engine` (a JIT module at its install location), or '': any program can
+    load a genuine runtime DLL without running code through it, so the DLL alone is not enough."""
+    if _installed(proc, proc.path):
+        return f"the program is at {proc.path}"
+    if engine.lower() in DOTNET_RUNTIMES and (why := _managed(proc)):
+        return why
+    return ""
+
+
 def is_jit_host(proc: Process) -> str:
     """Why this process may run code it generated, or '' when nothing shows it. A JIT engine, a host named like one,
     or V8 files next to a program, whose path is not its install location (see _installed), gives a reason ending
-    in UNVERIFIED: the callers lower less for it."""
+    in UNVERIFIED: the callers lower less for it. So does a JIT engine at its install location in a program that
+    neither is at one nor, for .NET, has a CLR header (see _program_uses)."""
     named = ""
     for m in proc.modules:
         if m.name.lower() in JIT_MODULES:
-            if _installed(proc, m.path):
-                return f"{m.name} is loaded from {m.path}"
-            named = named or f"{m.name} is loaded from {m.path}"
+            if _installed(proc, m.path) and (uses := _program_uses(proc, m.name)):
+                return f"{m.name} is loaded from {m.path} ({uses})"
+            named = named or (f"{m.name} is loaded from {m.path}" + (
+                f", but {proc.path} is not at an install location" + (" and has no CLR header"
+                                                                     if m.name.lower() in DOTNET_RUNTIMES else "")
+                if _installed(proc, m.path) else ""))
     if proc.path and local_path(proc.path):
         folder = os.path.dirname(proc.path)
         marker = next((f for f in V8_MARKERS if os.path.exists(os.path.join(folder, f))), None)
@@ -164,9 +201,10 @@ def is_chromium(proc: Process) -> str:
     named = ""
     for m in proc.modules:
         if m.name.lower() in CHROMIUM_MODULES:
-            if _installed(proc, m.path):
-                return f"{m.name} is loaded from {m.path}"
-            named = named or f"{m.name} is loaded from {m.path}"
+            if _installed(proc, m.path) and (uses := _program_uses(proc, m.name)):
+                return f"{m.name} is loaded from {m.path} ({uses})"
+            named = named or (f"{m.name} is loaded from {m.path}" + (
+                f", but {proc.path} is not at an install location" if _installed(proc, m.path) else ""))
     if proc.path and local_path(proc.path):
         folder = os.path.dirname(proc.path)
         try:

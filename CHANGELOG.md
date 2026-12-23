@@ -18,6 +18,11 @@
   stayed `low`, because the import table was read after the hooks; it is `critical` now. And a return after a
   call into the destination of a hook lowered as Chromium's sandbox became `critical` ("injected") next to the
   `low` hook ("expected") on the same memory; that memory keeps the JIT host's level again, as in 0.3.1.
+- A genuine runtime DLL lent full JIT or Chromium trust to any program that loaded it: a native `evil.exe` in
+  Downloads loading the installed `clrjit.dll` had its own private code at `info`/`low` (q5-qa, INFO-1). Full
+  trust from a JIT or Chromium DLL now needs the program at an install location too, or for the .NET runtimes a
+  CLR header in the program's image or in an image in its folder (per-user .NET apps keep it); otherwise the
+  by-name level applies, with the reason in the evidence.
 - A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
   `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
   or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program

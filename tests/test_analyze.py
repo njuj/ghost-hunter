@@ -177,10 +177,14 @@ class Hooks(unittest.TestCase):
         return analyze(proc, Context(read_file=lambda p: files[p.lower()]))
 
     def test_chromium_sandbox_interception_is_low(self):
-        found = self._sandboxed("NtOpenFile", chromium=True)
+        found = self._sandboxed("NtOpenFile", chromium=True, exe=r"C:\Program Files\Google\Chrome\Application\chrome.exe")
         self.assertEqual(rules(found), [("inline-hook", "low")])
         self.assertIn("Chromium's sandbox", found[0].title)
         self.assertIn(f"chrome.dll is loaded from {self.CHROME}", found[0].evidence["lowered_by"])
+        # q5-qa INFO-1 (phase 5): the genuine chrome.dll loaded by a program that is not at an install location
+        found = self._sandboxed("NtOpenFile", chromium=True)
+        self.assertEqual(rules(found), [("inline-hook", "medium")])
+        self.assertIn(r"but C:\app\app.exe is not at an install location", found[0].evidence["lowered_by"])
 
     def test_chromium_by_name_or_files_only_is_medium(self):
         # e4-field's review of unit 04 (M2): a chrome.dll / chrome_elf.dll / libcef.dll loaded from any folder, or

@@ -214,7 +214,7 @@ CLRJIT = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"
 
 
 class JitHosts(unittest.TestCase):
-    def masked(self, value: int, name: str, path: str = DOTNET, modules=(SYS,)):
+    def masked(self, value: int, name: str, path: str = DOTNET, modules=(SYS,), clr: bool = False):
         """A thread whose stack holds `value`, pointing into memory allocated RWX and now RW (.NET's heaps look
         like this, and so does a sleep-masked implant). `modules`: image paths mapped too (ntdll.dll's gives the
         system drive)."""
@@ -226,6 +226,8 @@ class JitHosts(unittest.TestCase):
                   for i, m in enumerate(modules)]
         proc, _, _ = make_process(mem, extra=[Region(HEAP, 0x1000, HEAP, RWX, RW, MEM_PRIVATE)] + images,
                                   threads=[Thread(5, DLL_BASE + 0x1000, 0x30000000)], name=name, path=path)
+        if clr:                                      # the program is a .NET assembly: a CLR header (data directory 14)
+            mem.write(EXE_BASE + DIRS + 14 * 8, struct.pack("<II", 0x2000, 0x48))
         from test_analyze import DLL_PE
         known = {path.lower(): EXE_PE, DLL.lower(): DLL_PE}
 
@@ -254,7 +256,7 @@ class JitHosts(unittest.TestCase):
                 ("node.exe", r"\\?\C:\Program Files\nodejs\node.exe", (SYS,), "low"),
                 ("powershell.exe", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "low"),
                 ("powershell.exe", r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "low"),
-                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT), "low"),
+                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT), "medium"),                     # q5 INFO-1: see below
                 ("code.exe", user, (SYS,), "medium"),                                        # a per-user install
                 ("node.exe", r"C:\Users\v\Downloads\node.exe", (SYS,), "medium"),
                 ("powershell.exe", r"C:\Users\Public\powershell.exe", (SYS,), "medium"),
@@ -272,6 +274,16 @@ class JitHosts(unittest.TestCase):
             with self.subTest(name=name, path=path, modules=modules):
                 found = self.masked(HEAP + 0x17, name, path, modules)
                 self.assertEqual(rules(found), [("stack-return", severity)])
+        # q5-qa INFO-1 (phase 5): a genuine runtime DLL loaded by a program in a user folder lent it full trust; now
+        # only a program that is itself a .NET assembly (or at an install location) gets it
+        for path, clr, severity in ((r"C:\Users\v\Downloads\evil.exe", False, "medium"),
+                                    (r"C:\Users\v\Downloads\evil.exe", True, "low"),
+                                    (r"C:\Program Files\Some App\app.exe", False, "low")):
+            with self.subTest(path=path, clr=clr):
+                found = self.masked(HEAP + 0x17, "app.exe", path, (SYS, CLRJIT), clr)
+                self.assertEqual(rules(found), [("stack-return", severity)])
+                if severity == "medium":
+                    self.assertIn("is not at an install location and has no CLR header", found[0].evidence["lowered_by"])
                 if severity == "medium":
                     self.assertIn("JIT host by name only; location not verified", found[0].evidence["lowered_by"])
                     self.assertNotIn("JIT-compiled", found[0].title)
@@ -325,9 +337,10 @@ class Evidence(unittest.TestCase):
         self.assertIn(f"the process is {node} (nothing else", by_name[0].evidence["lowered_by"])
         clr = CLRJIT
         engine = Region(0x7FFB00000000, 0x1000, 0x7FFB00000000, 0x80, 0x02, MEM_IMAGE, clr)
-        proc, _, ctx = make_process(mem, extra=rwx + [engine, ntdll],
-                                    files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE, clr.lower(): DLL_PE,
-                                           SYS.lower(): DLL_PE})
+        proc, mem, ctx = make_process(mem, extra=rwx + [engine, ntdll],
+                                      files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE, clr.lower(): DLL_PE,
+                                             SYS.lower(): DLL_PE})
+        mem.write(EXE_BASE + DIRS + 14 * 8, struct.pack("<II", 0x2000, 0x48))   # a .NET program (CLR header)
         self.assertIn("clrjit.dll is loaded", analyze(proc, ctx)[0].evidence["lowered_by"])
 
 

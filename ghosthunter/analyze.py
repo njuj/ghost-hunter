@@ -131,8 +131,9 @@ def _installed(proc: Process, path: str | None) -> bool:
 
 
 def is_jit_host(proc: Process) -> str:
-    """Why this process may run code it generated, or '' when nothing shows it. A JIT engine or host whose path is
-    not its install location (see _installed) gives a reason ending in UNVERIFIED: the callers lower less for it."""
+    """Why this process may run code it generated, or '' when nothing shows it. A JIT engine, a host named like one,
+    or V8 files next to a program, whose path is not its install location (see _installed), gives a reason ending
+    in UNVERIFIED: the callers lower less for it."""
     named = ""
     for m in proc.modules:
         if m.name.lower() in JIT_MODULES:
@@ -142,8 +143,10 @@ def is_jit_host(proc: Process) -> str:
     if proc.path and local_path(proc.path):
         folder = os.path.dirname(proc.path)
         marker = next((f for f in V8_MARKERS if os.path.exists(os.path.join(folder, f))), None)
-        if marker:
+        if marker and _installed(proc, proc.path):
             return f"{marker} is next to the program"
+        if marker:              # any program can have such a file put next to it: in a user folder that is a name only
+            named = named or f"V8 files next to the program ({marker} in {folder})"
     if proc.name.lower() in JIT_PROCESSES:
         if _installed(proc, proc.path):
             return f"the process is {proc.path} (nothing else shows a JIT engine)"

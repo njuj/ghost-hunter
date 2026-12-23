@@ -12,7 +12,10 @@
   - A name at any other location (also a per-user install such as VS Code's default one) gives a stack return
     `medium`, executable memory its ordinary level and a thread start `high`, with "JIT host by name only; location
     not verified" in the evidence.
-  - V8's files next to the program count as before.
+  - V8's files next to the program (`v8_context_snapshot.bin`, `snapshot_blob.bin`, `icudtl.dat`, even empty)
+    give full lowering only when the program's own path passes the same check; next to a program in a user
+    folder they count as a name only. Per-user Electron apps (VS Code's default install, Discord, Obsidian)
+    therefore get `medium` for a stack return into generated code, not `info`.
 - A scanned process could make ghost-hunter open files on a server it chose: the folder of a program started from
   a share (looked at for V8's files) and modules mapped from a drive letter mapped to a share. Opening them sends
   the scanning account's credentials to that server. Only paths on a local disk are opened now, by the same rules as

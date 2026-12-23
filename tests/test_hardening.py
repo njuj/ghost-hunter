@@ -280,6 +280,24 @@ class JitHosts(unittest.TestCase):
         self.assertEqual(rules(self.masked(HEAP + 0x40, "app.exe")), [("stack-return", "critical")])
 
 
+    def test_v8_files_next_to_a_program_lower_fully_only_at_an_install_location(self):
+        # e4-field's review of unit 03 (M1): a V8 file, even empty, put next to any program in a user folder gave
+        # full JIT trust. Now the program's own path must pass the same install-location check as a JIT name
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "snapshot_blob.bin").write_bytes(b"")              # synthetic, empty
+            found = self.masked(HEAP + 0x17, "app.exe", os.path.join(tmp, "app.exe"))
+            self.assertEqual(rules(found), [("stack-return", "medium")])
+            reason = found[0].evidence["lowered_by"]
+            self.assertIn("V8 files next to the program (snapshot_blob.bin", reason)
+            self.assertTrue(reason.endswith("JIT host by name only; location not verified"))
+        app = r"C:\Program Files\Some App\app.exe"                       # cannot be written here: the lookup is mocked
+        with mock.patch("ghosthunter.analyze.os.path.exists", lambda p: p.lower() == r"c:\program files\some app\icudtl.dat"):
+            found = self.masked(HEAP + 0x17, "app.exe", app)
+        self.assertEqual(rules(found), [("stack-return", "low")])
+        self.assertIn("icudtl.dat is next to the program", found[0].evidence["lowered_by"])
+
+
 class Evidence(unittest.TestCase):
     def test_every_finding_carries_evidence(self):
         mem = Memory()

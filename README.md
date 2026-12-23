@@ -105,10 +105,11 @@ The first version reported 1,324 criticals on my PC. Following the trampolines a
 python -m unittest discover -s tests -v
 ```
 
-There are 60 tests:
+There are 72 tests:
 
 - **On any OS:** the analysis runs on made-up process snapshots. This covers each check, plus the normal cases it must leave alone: relocated DLLs, threads starting in modules, JIT memory, data pointers in code sections, a program hooking itself, and heap pointers or call-less values on a stack.
 - **Hostile input** ([`tests/test_hardening.py`](tests/test_hardening.py)): DLL files whose sizes, relocation and delay-import tables were forged, threads whose stack bounds name one stack many times or far too much memory, an import slot into an allocation whose first page was never committed, escape sequences in export names, module paths and process names, a security product's hook that a thread is waiting inside, and pointers into a JIT engine's heaps. Each of these tests fails on 0.2.0, apart from three guards (handles are closed, no invisible characters in the source, masked code outside JIT hosts stays critical).
+- **Paths a process names** ([`tests/test_paths.py`](tests/test_paths.py)): share, device, stream and relative paths, a drive letter mapped to a share and a folder linked to one are refused without a file call; a process on a share is analysed without opening its files; on Windows, a live snapshot whose mappings are made to look like a share opens none of them, lists them as not opened and reports no phantom module, while a module deleted while mapped still is one. Every file call is recorded and the made-up host is never contacted.
 - **Live, on Windows** (in CI on GitHub's Windows runners): [`tests/target.py`](tests/target.py) starts a harmless Python process. It plants exactly one artefact in **itself**: a suspended thread on a `ret` instruction, a tiny PE in private memory, a `jmp` written over `Beep` (which it never calls), a rewritten import slot, or 12 KB of `int3` over a copy of `dbghelp.dll` that it maps without running. Two targets run a 32-byte stub that only calls `SleepEx(INFINITE)` from a normal Python thread; one of them then XORs the stub and makes it non-executable, the way a sleep-masking implant does. ghost-hunter must find exactly that, at the right address, and nothing serious in a clean process.
 
 ## Safety and limits
@@ -126,6 +127,7 @@ There are 60 tests:
   | delay-load descriptors | 1,024 per DLL |
 
   A stack range that several TEBs name is read once. A limit that is hit is listed for that process (`incomplete:` in the report, `limits` in the JSON). Return addresses into memory that was made non-executable need no `call` check, so decoys cannot use up the budget that finds a sleep-masked implant.
+- **Files are opened only on a local disk.** The program path and the files behind a process's mappings come from that process, and opening a file on a share makes Windows send the scanning account's credentials to that server. Paths that are not on a local fixed, removable or optical drive (UNC paths, drive letters mapped to shares, device paths), or that pass through a link to one or a folder that cannot be checked, are not opened; those modules are not compared and are listed as `incomplete:`. A module deleted while mapped (NTFS moves it under `$Extend\$Deleted`) is still reported as `phantom-module`.
 - **Memory.** Only the headers of each DLL are kept between processes. A file is read whole only when one of its code pages was changed, and then only the sections being compared are rebuilt. A whole-machine scan on my PC went from 6.7 GB to 127 MB.
 - **One process cannot end the scan.** If its analysis fails, the error is listed for that process and the others are scanned. Processes that exit before they can be opened are counted (`exited` in the JSON); one that exits while it is read is marked incomplete.
 - **Terminal safety.** Process names, module paths and export names are printed with control, bidi and line-separator characters escaped (`\x1b`, `\u202e`), so a name cannot move the cursor, add a line or reverse itself. `--dump` file names keep only letters, digits, `.`, `-` and `_` from the process name.
@@ -143,6 +145,7 @@ There are 60 tests:
 
 ```
 ghosthunter/collect.py   the live, read-only view of a process (ctypes: VirtualQueryEx, QueryWorkingSetEx, NtQueryInformationThread…)
+ghosthunter/files.py     which paths a process names may be opened (local disks only)
 ghosthunter/model.py     the snapshot: regions, modules, threads (no Windows needed)
 ghosthunter/pe.py        enough PE parsing to rebuild what a DLL's code should be in memory
 ghosthunter/analyze.py   the checks

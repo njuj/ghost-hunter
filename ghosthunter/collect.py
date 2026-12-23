@@ -6,10 +6,12 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import string
 import sys
 from ctypes import wintypes as W
 
+from .files import local_path, not_local_limits
 from .model import MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, Process, Region, Thread
 
 if sys.platform != "win32":                       # pragma: no cover
@@ -23,6 +25,8 @@ THREAD_QUERY_INFORMATION, THREAD_QUERY_LIMITED_INFORMATION = 0x0040, 0x0800
 TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD = 0x2, 0x4
 INVALID_HANDLE = ctypes.c_void_p(-1).value
 ERROR_INVALID_PARAMETER, STILL_ACTIVE = 87, 259
+# where NTFS moves a file deleted while it is mapped (POSIX delete): gone, and its folder is not readable
+DELETED = re.compile(r"[A-Za-z]:\\\$Extend\\\$Deleted\\", re.I)
 
 
 class MEMORY_BASIC_INFORMATION(ctypes.Structure):
@@ -162,6 +166,7 @@ class LiveProcess:
 
     def __init__(self, pid: int):
         self.pid = pid
+        self.not_local: set[str] = set()
         self.h = k32.OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, False, pid)
         if not self.h:
             raise AccessDenied(ctypes.get_last_error(), f"cannot open process {pid}")
@@ -220,7 +225,14 @@ class LiveProcess:
                     if alloc not in paths:
                         n = k32.K32GetMappedFileNameW(self.h, ctypes.c_void_p(base), name, 1024)
                         p = dos_path(name.value) if n else None
-                        paths[alloc] = (p, bool(p) and os.path.exists(p))
+                        if p and DELETED.match(p):
+                            paths[alloc] = (p, False)
+                        elif p and local_path(p) is None:
+                            if mbi.Type == MEM_IMAGE:
+                                self.not_local.add(p)
+                            paths[alloc] = (p, True)        # not opened: whether the file exists is not known
+                        else:
+                            paths[alloc] = (p, bool(p) and os.path.exists(p))
                     path, exists = paths[alloc]
                 out.append(Region(base, size, alloc, mbi.AllocationProtect, mbi.Protect, mbi.Type, path, exists))
             nxt = base + size
@@ -258,6 +270,7 @@ def snapshot(pid: int, name: str = "", threads: dict[int, list[int]] | None = No
     path = lp.image_path()
     proc = Process(pid, name or (os.path.basename(path) if path else str(pid)), path, lp.regions(), ths,
                    lp.peb_image_base(), lp.wow64(), lp.read, lp.private_code_pages)
+    proc.limits += not_local_limits(path, lp.not_local)
     return proc, lp
 
 

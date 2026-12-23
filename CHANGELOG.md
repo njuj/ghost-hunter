@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Security
+- A scanned process could make ghost-hunter open files on a server it chose: the folder of a program started from
+  a share (looked at for V8's files) and modules mapped from a drive letter mapped to a share. Opening them sends
+  the scanning account's credentials to that server. Only paths on a local disk are opened now, by the same rules as
+  njuj-forensics' `memcore.files.local_path`; what is refused is listed as `incomplete:`. Device paths without a
+  drive letter were reported as `phantom-module` (high) because the lookup failed; they are listed as not opened
+  instead, and a module deleted while mapped (`C:\$Extend\$Deleted\...`) is still a phantom (tests/test_paths.py).
+
 ### Performance
 - Comparing a module's code with its file skips equal 4 KB blocks at once, and `Process.module_at` uses a
   sorted lookup when modules do not overlap (otherwise the ordered search as before). Same results, checked

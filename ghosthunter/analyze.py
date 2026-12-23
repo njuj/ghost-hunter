@@ -23,6 +23,7 @@ import struct
 from dataclasses import dataclass, field
 
 from . import pe as pelib
+from .files import local_path
 from .model import (EXECUTABLE, MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, WRITABLE_EXEC, Finding, Module, Process,
                     Region, prot_name)
 
@@ -77,6 +78,8 @@ class Context:
         try:
             if self.read_file:
                 data = self.read_file(path)[:size]
+            elif local_path(path) is None:
+                return None
             else:
                 with open(path, "rb") as fh:
                     data = fh.read(size)
@@ -105,7 +108,7 @@ def is_jit_host(proc: Process) -> str:
     m = next((m for m in proc.modules if m.name.lower() in JIT_MODULES), None)
     if m:
         return f"{m.name} is loaded"
-    if proc.path:
+    if proc.path and local_path(proc.path):
         folder = os.path.dirname(proc.path)
         marker = next((f for f in V8_MARKERS if os.path.exists(os.path.join(folder, f))), None)
         if marker:
@@ -119,7 +122,7 @@ def is_chromium(proc: Process) -> bool:
     """Chrome, Edge and every Electron/CEF app: the ones whose children run inside Chromium's sandbox."""
     if any(m.name.lower() in CHROMIUM_MODULES for m in proc.modules):
         return True
-    if proc.path:
+    if proc.path and local_path(proc.path):
         try:
             return all(os.path.exists(os.path.join(os.path.dirname(proc.path), m)) for m in V8_MARKERS[1:])
         except OSError:

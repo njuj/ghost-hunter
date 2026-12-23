@@ -5,6 +5,7 @@ carries and how the CLI reports what it could not examine.
 
 Synthetic snapshots run on any OS. Live tests on Windows only read the test's own child processes."""
 
+import hashlib
 import json
 import os
 import struct
@@ -270,8 +271,25 @@ class Output(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             written = dump(proc, analyze(proc, ctx), d)
             self.assertEqual(len(written), 1)                     # pe-in-memory and thread-start: one block, one file
-            self.assertEqual(os.listdir(d), [os.path.basename(written[0])])
+            self.assertEqual(os.listdir(d), [os.path.basename(written[0]["file"])])
             self.assertTrue(os.listdir(d)[0].startswith("notes.txt_evil.exe_4242_"))
+
+    def test_dump_never_overwrites_and_records_each_copy(self):
+        mem = Memory()
+        mem.put(HEAP, make_pe(b"\xc3"))
+        proc, _, ctx = make_process(mem, extra=[Region(HEAP, 0x3000, HEAP, RX, RX, MEM_PRIVATE)],
+                                    threads=[Thread(7, HEAP + 0x10)])
+        found = analyze(proc, ctx)
+        with tempfile.TemporaryDirectory() as d:
+            first = dump(proc, found, d)
+            path, data = first[0]["file"], Path(first[0]["file"]).read_bytes()
+            self.assertEqual(first[0]["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual((first[0]["pid"], first[0]["start"], first[0]["size"]), (4242, f"{HEAP:#x}", len(data)))
+            self.assertEqual(dump(proc, found, d), first)                 # the same bytes again: kept, still listed
+            Path(path).write_bytes(b"an earlier, different copy")
+            self.assertEqual(dump(proc, found, d), [])
+            self.assertEqual(Path(path).read_bytes(), b"an earlier, different copy")
+            self.assertTrue(any("not overwritten" in x for x in proc.limits), proc.limits)
 
     def test_no_invisible_or_bidi_characters_in_the_source(self):
         for path in list((ROOT / "ghosthunter").glob("*.py")) + list((ROOT / "tests").glob("*.py")):

@@ -10,6 +10,11 @@
   drive letter were reported as `phantom-module` (high) because the lookup failed; they are listed as not opened
   instead, and a module deleted while mapped (`C:\$Extend\$Deleted\...`) is still a phantom (tests/test_paths.py).
 
+### Output
+- `--dump` opens each file exclusively and never overwrites one already in the folder: the same bytes are
+  kept, other content is left alone and the block is listed under `incomplete:`. With `--json` the report gains
+  `dumps`: each copy's file, SHA-256, pid, process, rule, address, allocation start, requested and read size.
+
 ### Performance
 - Comparing a module's code with its file skips equal 4 KB blocks at once, and `Process.module_at` uses a
   sorted lookup when modules do not overlap (otherwise the ordered search as before). Same results, checked

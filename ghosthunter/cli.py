@@ -4,6 +4,7 @@ Exit codes: 0 nothing at or above --fail-on · 1 findings · 2 could not run."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -109,7 +110,10 @@ def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: 
     return "\n".join(lines) + "\n"
 
 
-def dump(proc: Process, findings: list[Finding], folder: str) -> list[str]:
+def dump(proc: Process, findings: list[Finding], folder: str) -> list[dict]:
+    """Save the memory behind each finding up to high severity, one file per block. A file already in the folder is
+    never overwritten: one with the same bytes is kept as the copy, a different one is listed as a limit. Each copy
+    is returned with its SHA-256 and where it came from."""
     os.makedirs(folder, exist_ok=True)
     written, done = [], set()
     name = re.sub(r"[^\w.-]", "_", proc.name)            # a process name can hold ':' (an alternate data stream)
@@ -124,10 +128,23 @@ def dump(proc: Process, findings: list[Finding], folder: str) -> list[str]:
         done.add((start, size))
         data = proc.read(start, size)
         path = os.path.join(folder, f"{name}_{proc.pid}_{f.address:#x}_{f.rule}.bin")
-        with open(path, "wb") as fh:
-            fh.write(data)
-        written.append(path)
+        try:
+            with open(path, "xb") as fh:
+                fh.write(data)
+        except FileExistsError:
+            if not (os.path.isfile(path) and not os.path.islink(path) and _same_bytes(path, data)):
+                proc.limits.append(f"--dump: {os.path.basename(path)} is already in {folder} with other content; "
+                                   f"not overwritten, this block was not saved")
+                continue
+        written.append({"file": path, "sha256": hashlib.sha256(data).hexdigest(), "pid": proc.pid,
+                        "process": proc.name, "rule": f.rule, "address": f"{f.address:#x}", "start": f"{start:#x}",
+                        "requested": size, "size": len(data)})
     return written
+
+
+def _same_bytes(path: str, data: bytes) -> bool:
+    with open(path, "rb") as fh:
+        return fh.read(len(data) + 1) == data
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -179,7 +196,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps({"version": __version__, "schema_version": 2, "skipped": skipped, "exited": exited, "processes": [
             {"pid": p.pid, "name": p.name, "path": p.path, "wow64": p.wow64, "complete": not p.limits, "limits": p.limits,
-             "findings": [f.to_dict() for f in fs]} for p, fs in results]}, indent=2))
+             "findings": [f.to_dict() for f in fs]} for p, fs in results],
+            **({"dumps": dumped} if args.dump else {})}, indent=2))
     else:
         color = not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ
         sys.stdout.write(render(results, skipped, elapsed, args.min_severity, color, exited))

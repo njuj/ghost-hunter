@@ -53,6 +53,8 @@
   program or in a version folder of it; otherwise `medium`); and a jump into private memory written into clr.dll,
   or int3 in a clr.dll in Temp, was "patched its own code", `info`, by name (a runtime's own patch now counts only
   at its install location and only while it stays inside the module; anything else is a hook at its usual level).
+- Tests: the export-lookup speed guard measures CPU time (time.process_time) instead of wall-clock time, with the
+  same 5 s limit, so a loaded machine no longer fails it (it failed once for q5-qa and once here under load).
 - A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
   `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
   or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program

@@ -137,9 +137,9 @@ class ForgedFileOnDisk(unittest.TestCase):
         proc, mem, ctx = process_with(make_pe(b"\x90" * code, exports={f"F{i}": 0x1000 + i for i in range(60000)}))
         for k in range(0, code, 9):
             mem.write(DLL_BASE + 0x1000 + k, b"\xcc")
-        started = time.perf_counter()
+        started = time.process_time()
         analyze(proc, ctx)
-        self.assertLess(time.perf_counter() - started, 5)        # was every export scanned per change: 21 s
+        self.assertLess(time.process_time() - started, 5)        # CPU seconds; was every export scanned per change: 21 s
 
     def test_only_headers_are_kept_for_files_whose_code_is_unchanged(self):
         with tempfile.TemporaryDirectory() as d:

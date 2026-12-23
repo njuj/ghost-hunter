@@ -208,17 +208,32 @@ class SecurityProductHooks(unittest.TestCase):
         self.assertEqual(rules(analyze(proc, ctx)), [("inline-hook", "low")])
 
 
+SYS = r"C:\Windows\System32\ntdll.dll"
+DOTNET = r"C:\Program Files\dotnet\dotnet.exe"
+CLRJIT = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"
+
+
 class JitHosts(unittest.TestCase):
-    def masked(self, value: int, name: str):
+    def masked(self, value: int, name: str, path: str = DOTNET, modules=(SYS,)):
         """A thread whose stack holds `value`, pointing into memory allocated RWX and now RW (.NET's heaps look
-        like this, and so does a sleep-masked implant)."""
+        like this, and so does a sleep-masked implant). `modules`: image paths mapped too (ntdll.dll's gives the
+        system drive)."""
         mem = Memory()
         mem.put(0x30000000, struct.pack("<QQQ", 0, 0x31002000, 0x31000000))
         mem.put(0x31000000, struct.pack("<Q", value).ljust(0x2000, b"\0"))
         mem.put(HEAP, b"\0" * 0x1000)
-        proc, _, ctx = make_process(mem, extra=[Region(HEAP, 0x1000, HEAP, RWX, RW, MEM_PRIVATE)],
-                                    threads=[Thread(5, DLL_BASE + 0x1000, 0x30000000)], name=name)
-        return [f for f in analyze(proc, ctx) if f.rule == "stack-return"]
+        images = [Region(0x7FFB00000000 + i * 0x10000, 0x1000, 0x7FFB00000000 + i * 0x10000, 0x80, 0x02, MEM_IMAGE, m)
+                  for i, m in enumerate(modules)]
+        proc, _, _ = make_process(mem, extra=[Region(HEAP, 0x1000, HEAP, RWX, RW, MEM_PRIVATE)] + images,
+                                  threads=[Thread(5, DLL_BASE + 0x1000, 0x30000000)], name=name, path=path)
+        from test_analyze import DLL_PE
+        known = {path.lower(): EXE_PE, DLL.lower(): DLL_PE}
+
+        def read(p):
+            if p.lower() in known:
+                return known[p.lower()]
+            raise FileNotFoundError(p)
+        return [f for f in analyze(proc, Context(read_file=read)) if f.rule == "stack-return"]
 
     def test_aligned_pointers_into_a_jit_heap_are_not_sleeping_code(self):
         self.assertEqual(self.masked(HEAP + 0x40, "dotnet.exe"), [])
@@ -227,6 +242,39 @@ class JitHosts(unittest.TestCase):
         found = self.masked(HEAP + 0x17, "dotnet.exe")
         self.assertEqual(rules(found), [("stack-return", "low")])
         self.assertIn("JIT engine", found[0].evidence["lowered_by"])
+
+    def test_a_jit_name_lowers_fully_only_at_its_install_location_on_the_system_drive(self):
+        # e5-qa (phase 4, GH-1): the process name or a JIT DLL's base name alone lowered a stack return into
+        # private memory from critical to low (masked) or info, so node.exe in Downloads or a clr.dll in %TEMP%
+        # hid injected code. Now: at its install location on ntdll.dll's drive, as before; a name elsewhere, medium
+        user = r"C:\Users\v\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+        rows = [("app.exe", r"C:\app\app.exe", (SYS,), "critical"),                       # no JIT: unchanged
+                ("dotnet.exe", DOTNET, (SYS,), "low"),
+                ("node.exe", r"C:\Program Files\nodejs\node.exe", (SYS,), "low"),
+                ("node.exe", r"\\?\C:\Program Files\nodejs\node.exe", (SYS,), "low"),
+                ("powershell.exe", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "low"),
+                ("powershell.exe", r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "low"),
+                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT), "low"),
+                ("code.exe", user, (SYS,), "medium"),                                        # a per-user install
+                ("node.exe", r"C:\Users\v\Downloads\node.exe", (SYS,), "medium"),
+                ("powershell.exe", r"C:\Users\Public\powershell.exe", (SYS,), "medium"),
+                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Users\v\AppData\Local\Temp\clr.dll"), "medium"),
+                ("node.exe", r"D:\Program Files\nodejs\node.exe", (SYS,), "medium"),          # not the system drive
+                ("node.exe", r"C:\Program Files\nodejs\node.exe", (), "medium"),              # no ntdll.dll
+                ("node.exe", r"C:\Program Files\nodejs\node.exe", (r"D:\Windows\System32\ntdll.dll",), "medium"),
+                ("node.exe", r"C:\Program Files\..\Users\v\node.exe", (SYS,), "medium"),
+                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT, CLRJIT), "medium"),                # the path held twice
+                ("app.exe", r"C:\app\app.exe", (SYS, r"D:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"),
+                 "medium"),
+                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Windows\Temp\clrjit.dll"), "medium"),
+                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Windows\System32\Tasks\x\clrjit.dll"), "medium")]
+        for name, path, modules, severity in rows:
+            with self.subTest(name=name, path=path, modules=modules):
+                found = self.masked(HEAP + 0x17, name, path, modules)
+                self.assertEqual(rules(found), [("stack-return", severity)])
+                if severity == "medium":
+                    self.assertIn("JIT host by name only; location not verified", found[0].evidence["lowered_by"])
+                    self.assertNotIn("JIT-compiled", found[0].title)
 
     def test_outside_a_jit_host_any_value_is_critical(self):
         self.assertEqual(rules(self.masked(HEAP + 0x40, "app.exe")), [("stack-return", "critical")])
@@ -250,14 +298,18 @@ class Evidence(unittest.TestCase):
         mem = Memory()
         mem.put(HEAP, b"\x90" * 0x1000)
         rwx = [Region(HEAP, 0x1000, HEAP, RWX, RWX, MEM_PRIVATE)]
-        by_name = analyze(*make_process(mem, extra=rwx, name="node.exe")[::2])
-        self.assertEqual(rules(by_name), [("unbacked-exec", "info")])
-        self.assertIn("named node.exe (nothing else", by_name[0].evidence["lowered_by"])
-        clr = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"
-        engine = Region(0x7FFB00000000, 0x1000, 0x7FFB00000000, 0x80, 0x02, MEM_IMAGE, clr)
+        node = r"C:\Program Files\nodejs\node.exe"
+        ntdll = Region(0x7FFC00000000, 0x1000, 0x7FFC00000000, 0x80, 0x02, MEM_IMAGE, SYS)
         from test_analyze import DLL_PE
-        proc, _, ctx = make_process(mem, extra=rwx + [engine],
-                                    files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE, clr.lower(): DLL_PE})
+        by_name = analyze(*make_process(mem, extra=rwx + [ntdll], name="node.exe", path=node,
+                                        files={node.lower(): EXE_PE, DLL.lower(): DLL_PE, SYS.lower(): DLL_PE})[::2])
+        self.assertEqual(rules(by_name), [("unbacked-exec", "info")])
+        self.assertIn(f"the process is {node} (nothing else", by_name[0].evidence["lowered_by"])
+        clr = CLRJIT
+        engine = Region(0x7FFB00000000, 0x1000, 0x7FFB00000000, 0x80, 0x02, MEM_IMAGE, clr)
+        proc, _, ctx = make_process(mem, extra=rwx + [engine, ntdll],
+                                    files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE, clr.lower(): DLL_PE,
+                                           SYS.lower(): DLL_PE})
         self.assertIn("clrjit.dll is loaded", analyze(proc, ctx)[0].evidence["lowered_by"])
 
 

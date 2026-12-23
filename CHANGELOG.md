@@ -3,6 +3,16 @@
 ## Unreleased
 
 ### Security
+- A JIT engine's or JIT host's name alone no longer lowers a severity fully. A process named `node.exe` or
+  `powershell.exe` from a user folder, or one that loads a `clr.dll` from `%TEMP%`, had a stack return into private
+  memory reported as `info` (after a call) or `low` (masked) instead of `critical`, and executable memory as `info`.
+  - Full lowering now needs the DLL's path, or the program's for a host named like one, at its install location:
+    `Windows\System32` or `SysWOW64`, `Windows\Microsoft.NET\Framework*`, or `Program Files*`, on the drive of the
+    process's own `ntdll.dll`, with no `.` or `..` component and no other module at the same path.
+  - A name at any other location (also a per-user install such as VS Code's default one) gives a stack return
+    `medium`, executable memory its ordinary level and a thread start `high`, with "JIT host by name only; location
+    not verified" in the evidence.
+  - V8's files next to the program count as before.
 - A scanned process could make ghost-hunter open files on a server it chose: the folder of a program started from
   a share (looked at for V8's files) and modules mapped from a drive letter mapped to a share. Opening them sends
   the scanning account's credentials to that server. Only paths on a local disk are opened now, by the same rules as

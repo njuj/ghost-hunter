@@ -17,6 +17,7 @@ from pebuild import make_pe  # noqa: E402
 RX, RWX, R, RW = 0x20, 0x40, 0x02, 0x04
 EXE = r"C:\app\app.exe"
 DLL = r"C:\Windows\System32\fake.dll"
+NTDLL, NTDLL_BASE = r"C:\Windows\System32\ntdll.dll", 0x7FFC00000000
 EXE_BASE, DLL_BASE, HEAP = 0x7FF600000000, 0x7FFA00000000, 0x20000000
 
 
@@ -70,13 +71,13 @@ DLL_PE = make_pe(DLL_CODE, relocs=[0x1010], exports={"DoWork": 0x1000, "Other": 
 
 
 def make_process(mem: Memory | None = None, *, extra: list[Region] = (), threads=(), name="app.exe",
-                 image_base: int | None = EXE_BASE, files: dict | None = None):
+                 image_base: int | None = EXE_BASE, files: dict | None = None, path: str = EXE):
     mem = mem or Memory()
     exe = load(mem, EXE_BASE, EXE_PE)
     dll = load(mem, DLL_BASE, DLL_PE)
-    regions = image_regions(EXE_BASE, EXE, exe) + image_regions(DLL_BASE, DLL, dll) + list(extra)
-    proc = Process(4242, name, EXE, regions, list(threads), image_base, False, mem.read, mem.private_pages)
-    files = files or {EXE.lower(): EXE_PE, DLL.lower(): DLL_PE}
+    regions = image_regions(EXE_BASE, path, exe) + image_regions(DLL_BASE, DLL, dll) + list(extra)
+    proc = Process(4242, name, path, regions, list(threads), image_base, False, mem.read, mem.private_pages)
+    files = files or {path.lower(): EXE_PE, DLL.lower(): DLL_PE}
     ctx = Context(read_file=lambda p: files[p.lower()])
     return proc, mem, ctx
 
@@ -232,8 +233,17 @@ class Other(unittest.TestCase):
         rwx = rx + [Region(HEAP + 0x10000, 0x1000, HEAP + 0x10000, RWX, RWX, MEM_PRIVATE)]
         self.assertEqual(rules(analyze(make_process(mem, extra=rx)[0], make_process()[2])), [("unbacked-exec", "low")])
         self.assertEqual(rules(analyze(make_process(mem, extra=rwx)[0], make_process()[2])), [("unbacked-exec", "medium")])
-        jit = make_process(mem, extra=rwx, name="node.exe")
+        # node.exe at its install location on the system drive (ntdll.dll's): expected; by name only: not lowered
+        node, ntdll = r"C:\Program Files\nodejs\node.exe", Region(NTDLL_BASE, 0x1000, NTDLL_BASE, 0x80, 0x02, MEM_IMAGE, NTDLL)
+        jit = make_process(mem, extra=rwx + [ntdll], name="node.exe", path=node,
+                           files={node.lower(): EXE_PE, DLL.lower(): DLL_PE, NTDLL.lower(): DLL_PE})
         self.assertEqual(rules(analyze(jit[0], jit[2])), [("unbacked-exec", "info")])
+        jit = make_process(mem, extra=rwx + [ntdll], name="node.exe", files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE,
+                                                                                NTDLL.lower(): DLL_PE})
+        found = analyze(jit[0], jit[2])
+        self.assertEqual(rules(found), [("unbacked-exec", "medium")])
+        self.assertNotIn("lowered_by", found[0].evidence)
+        self.assertIn("location not verified", found[0].evidence["jit_engine"])
 
     def stack_process(self, region_prot, alloc_prot, code, jit=False):
         """A thread whose stack (described by its TEB) holds a heap pointer, a module return address and a

@@ -19,6 +19,7 @@ from __future__ import annotations
 import bisect
 import ntpath
 import os
+import re
 import struct
 from dataclasses import dataclass, field
 
@@ -102,20 +103,52 @@ class Context:
         return self._parse(path, end)
 
 
+# Where a JIT engine or JIT host is installed: a file of that name anywhere else (a user folder, another drive) may be
+# anything, so its name alone lowers less. Path strings only, as the process lists them: never opened or resolved.
+_JIT_HOME = re.compile(r"windows\\(system32|syswow64)\\(windowspowershell\\v1\.0\\)?[^\\]+"
+                       r"|windows\\microsoft\.net\\framework(64)?\\v[0-9.]+\\[^\\]+|program files( \(x86\))?\\.+")
+_NTDLL = re.compile(r"([a-z]):\\windows\\(system32|syswow64)\\ntdll\.dll")
+UNVERIFIED = "JIT host by name only; location not verified"
+
+
+def _normal(path: str | None) -> str:
+    p = (path or "").replace("/", "\\").lower()
+    for prefix in ("\\\\?\\", "\\??\\"):
+        p = p.removeprefix(prefix)
+    # a "." or ".." component could walk out of the install folder: such a path is never taken as installed
+    return "" if any(part in (".", "..") for part in p.split("\\")) else p
+
+
+def _installed(proc: Process, path: str | None) -> bool:
+    """`path` is under Windows' or Program Files' install folders on the drive of the process's own ntdll.dll (every
+    ntdll.dll it maps on one drive, in System32 or SysWOW64), and no other module of the process has the same path."""
+    ntdll = [_NTDLL.fullmatch(_normal(m.path)) for m in proc.modules if m.name.lower() == "ntdll.dll"]
+    drives = {m.group(1) for m in ntdll if m}
+    p = _normal(path)
+    if not (ntdll and all(ntdll) and len(drives) == 1 and p.startswith(drives.pop() + ":\\")):
+        return False
+    return bool(_JIT_HOME.fullmatch(p[3:])) and sum(_normal(m.path) == p for m in proc.modules) <= 1
+
+
 def is_jit_host(proc: Process) -> str:
-    """Why this process may run code it generated: the JIT engine it loaded, V8 files next to it, or its name
-    ('' when none of these)."""
-    m = next((m for m in proc.modules if m.name.lower() in JIT_MODULES), None)
-    if m:
-        return f"{m.name} is loaded"
+    """Why this process may run code it generated, or '' when nothing shows it. A JIT engine or host whose path is
+    not its install location (see _installed) gives a reason ending in UNVERIFIED: the callers lower less for it."""
+    named = ""
+    for m in proc.modules:
+        if m.name.lower() in JIT_MODULES:
+            if _installed(proc, m.path):
+                return f"{m.name} is loaded from {m.path}"
+            named = named or f"{m.name} is loaded from {m.path}"
     if proc.path and local_path(proc.path):
         folder = os.path.dirname(proc.path)
         marker = next((f for f in V8_MARKERS if os.path.exists(os.path.join(folder, f))), None)
         if marker:
             return f"{marker} is next to the program"
     if proc.name.lower() in JIT_PROCESSES:
-        return f"the process is named {proc.name} (nothing else shows a JIT engine)"
-    return ""
+        if _installed(proc, proc.path):
+            return f"the process is {proc.path} (nothing else shows a JIT engine)"
+        named = named or f"the process is named {proc.name}, at {proc.path}"
+    return f"{named}: {UNVERIFIED}" if named else ""
 
 
 def is_chromium(proc: Process) -> bool:
@@ -270,17 +303,18 @@ def check_private_code(proc: Process, jit: str, trampolines: dict[int, str] | No
         rwx = [r for r in rest if r.protect & WRITABLE_EXEC]
         mapped = [r for r in rest if r.type == MEM_MAPPED]
         total = sum(r.size for r in rest)
-        sev = "info" if jit else "medium" if (rwx or mapped) else "low"
+        trusted = jit and not jit.endswith(UNVERIFIED)          # a JIT name at no install location lowers nothing here
+        sev = "info" if trusted else "medium" if (rwx or mapped) else "low"
         what = f"{len(rest)} region{'s' if len(rest) > 1 else ''} ({total:,} bytes)"
         if rwx:
             what += f", {len(rwx)} of them writable and executable"
         first = rest[0]
         findings.append(Finding("unbacked-exec", sev, "Executable memory with no file behind it",
                                 f"{what}. " + ("Expected here: this process runs a JIT engine (JavaScript, .NET or Java)."
-                                               if jit else "Normal for JIT engines; in other programs it is where injected code lives."),
+                                               if trusted else "Normal for JIT engines; in other programs it is where injected code lives."),
                                 first.base, total, proc.read(first.base, 32),
                                 evidence={"regions": len(rest), "writable": len(rwx), "mapped": len(mapped),
-                                          **({"lowered_by": f"JIT engine: {jit}"} if jit else {})}))
+                                          **({"lowered_by" if trusted else "jit_engine": f"JIT engine: {jit}"} if jit else {})}))
     return findings
 
 
@@ -604,6 +638,7 @@ def check_stacks(proc: Process, jit: str) -> list[Finding]:
         proc.limits.append(f"{unchecked:,} stack values into executable memory not checked for a call: "
                            f"{MAX_CALL_READS:,} already were")
     findings = []
+    by_name = "medium" if jit.endswith(UNVERIFIED) else ""      # a JIT name at no install location: neither ignored nor trusted
     for base, h in sorted(hits.items()):
         r, tids, n = h["region"], h["tids"], len(h["tids"])
         who = f"thread{'s' if n > 1 else ''} {', '.join(map(str, tids[:8]))}"
@@ -612,18 +647,19 @@ def check_stacks(proc: Process, jit: str) -> list[Finding]:
               **({"lowered_by": f"JIT engine: {jit}"} if jit else {})}
         if h["masked"]:
             findings.append(Finding(
-                "stack-return", "low" if jit else "critical", "Sleeping code hidden as non-executable memory",
+                "stack-return", by_name or ("low" if jit else "critical"), "Sleeping code hidden as non-executable memory",
                 f"{who} will return to {h['ret']:#x}, in private {prot_name(r.protect)} memory that was allocated "
                 f"{prot_name(r.alloc_protect)}: the code was made non-executable while it waits, the way sleep-masking "
                 f"implants (Ekko, Foliage, Cobalt Strike sleep mask) hide from memory scanners",
                 h["ret"], r.size, proc.read(r.base, 32), "T1055", ev))
         else:
             findings.append(Finding(
-                "stack-return", "info" if jit else "critical",
-                f"{n} thread{'s' if n > 1 else ''} running " + ("JIT-compiled code" if jit else "code no file stands behind"),
+                "stack-return", by_name or ("info" if jit else "critical"),
+                f"{n} thread{'s' if n > 1 else ''} running " + ("JIT-compiled code" if jit and not by_name
+                                                                 else "code no file stands behind"),
                 f"{who} will return to {h['ret']:#x}, right after a call instruction in private "
                 f"{prot_name(r.protect)} memory: " + ("expected, this process runs a JIT engine (JavaScript, .NET or Java)"
-                                                     if jit else "injected code is on the call stack even though the "
+                                                     if jit and not by_name else "injected code is on the call stack even though the "
                                                      "thread started inside a real module"),
                 h["ret"], r.size, proc.read(h["ret"] - 16, 32), "T1055", ev))
     return findings

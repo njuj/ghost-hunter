@@ -116,6 +116,18 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
         found = scan("powershell", [(A1, RWX, RW, code())], threads=[(7, A1 + 0x10)], stack=[A1 + 0x40])
         self.assertEqual(rules(found), [("thread-start", "critical"), ("stack-return", "critical")])   # phase 4: high only
 
+    def test_a_sleep_masked_pe_or_stub_allocation_is_marked_too(self):
+        # q5-qa review of unit 01 (M1): allocated RWX and now RW (sleep masking), holding a PE image or starting with a
+        # stub, was not marked: a masked return there was low, and an 8-byte aligned one was skipped
+        pe = make_pe(b"\xc3").ljust(0x3000, b"\0")
+        for host in ("powershell", "chrome"):
+            for what, data, value in (("pe", pe, A1 + 0x2017), ("pe, aligned", pe, A1 + 0x2040),
+                                      ("stub", code(None, STUB), A1 + 0x17)):
+                with self.subTest(host=host, what=what):
+                    found = scan(host, [(A1, RWX, RW, data)], stack=[value])
+                    self.assertEqual(rules(found), [("stack-return", "critical")])      # unit 01: low / nothing
+                    self.assertIn("PE image" if what.startswith("pe") else "shellcode", found[0].evidence["not_lowered"])
+
     def test_chromium_sandbox_hook_into_a_marked_allocation_is_critical(self):
         for what, allocs, threads in (("thread", [(A1, RX, RX, code())], [(7, A1 + 0x10)]),
                                       ("stub", [(A1, RWX, RWX, code(None, STUB))], [])):

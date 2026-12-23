@@ -10,6 +10,10 @@
   memory; and a hook of a Chromium-sandbox ntdll stub into such an allocation was `low`. A thread start is now
   `critical` in every process, and nothing in such an allocation is lowered: the evidence has `jit_engine` and
   `not_lowered` (why) instead of `lowered_by` (tests/test_gh1.py).
+- GH-1 (q5-qa review of the change above, M1): an allocation holding a PE image or starting with a known stub
+  was marked only while executable, so a sleep-masked one (allocated RWX, now RW) in a genuine JIT host still gave
+  a masked return `low`, or no finding for an 8-byte aligned return value. Memory allocated executable is marked
+  in either state now.
 - A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
   `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
   or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program

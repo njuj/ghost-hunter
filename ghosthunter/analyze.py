@@ -190,7 +190,8 @@ def _chromium_sandbox(proc: Process, hooks: list) -> str:
 
 def suspicious(proc: Process) -> dict[int, str]:
     """Allocations (by base) that something besides being executable marks: a thread started there, or it starts
-    with a known stub or holds a PE image. A JIT engine in the process lowers nothing that lands in one of them."""
+    with a known stub or holds a PE image. A JIT engine in the process lowers nothing that lands in one of them.
+    Memory allocated executable counts even when it is not executable now: sleep masking makes it RW."""
     out: dict[int, str] = {}
     for t in proc.threads:
         r = proc.region_at(t.start)
@@ -200,7 +201,7 @@ def suspicious(proc: Process) -> dict[int, str]:
             out.setdefault(t.start, f"thread {t.tid} started here")
     longest = max(len(stub) for stub, _ in STUBS)
     for base, regs in _allocations(proc).items():
-        exec_regs = [r for r in regs if r.executable]
+        exec_regs = [r for r in regs if r.executable or r.alloc_protect & EXECUTABLE]
         if not exec_regs or base in out:
             continue
         head = proc.read(base, 0x1000)

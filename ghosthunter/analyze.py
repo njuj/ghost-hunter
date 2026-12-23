@@ -154,22 +154,38 @@ def is_jit_host(proc: Process) -> str:
     return f"{named}: {UNVERIFIED}" if named else ""
 
 
-def is_chromium(proc: Process) -> bool:
-    """Chrome, Edge and every Electron/CEF app: the ones whose children run inside Chromium's sandbox."""
-    if any(m.name.lower() in CHROMIUM_MODULES for m in proc.modules):
-        return True
+CHROMIUM_UNVERIFIED = "Chromium by name only; location not verified"
+
+
+def is_chromium(proc: Process) -> str:
+    """Why this is Chrome, Edge or an Electron/CEF app (the ones whose children run inside Chromium's sandbox), or ''.
+    A Chromium module or V8 files whose path is not an install location (see _installed) give a reason ending in
+    CHROMIUM_UNVERIFIED: any program can load a DLL of that name or have those files put next to it."""
+    named = ""
+    for m in proc.modules:
+        if m.name.lower() in CHROMIUM_MODULES:
+            if _installed(proc, m.path):
+                return f"{m.name} is loaded from {m.path}"
+            named = named or f"{m.name} is loaded from {m.path}"
     if proc.path and local_path(proc.path):
+        folder = os.path.dirname(proc.path)
         try:
-            return all(os.path.exists(os.path.join(os.path.dirname(proc.path), m)) for m in V8_MARKERS[1:])
+            markers = all(os.path.exists(os.path.join(folder, m)) for m in V8_MARKERS[1:])
         except OSError:
-            return False
-    return False
+            markers = False
+        if markers and _installed(proc, proc.path):
+            return f"V8 files next to the program in {folder}"
+        if markers:
+            named = named or f"V8 files next to the program in {folder}"
+    return f"{named}: {CHROMIUM_UNVERIFIED}" if named else ""
 
 
-def _chromium_sandbox(proc: Process, hooks: list) -> bool:
-    """Every hook is an ntdll stub Chromium's sandbox intercepts, in a Chromium process: the broker did it."""
-    return bool(hooks) and is_chromium(proc) and all(
-        h.module.name.lower() == "ntdll.dll" and h.label in CHROMIUM_SANDBOX_NT for h in hooks)
+def _chromium_sandbox(proc: Process, hooks: list) -> str:
+    """Every hook is an ntdll stub Chromium's sandbox intercepts, in a Chromium process (the broker did it): why it
+    is one, as is_chromium says, or ''."""
+    if not hooks or not all(h.module.name.lower() == "ntdll.dll" and h.label in CHROMIUM_SANDBOX_NT for h in hooks):
+        return ""
+    return is_chromium(proc)
 
 
 def _allocations(proc: Process) -> dict[int, list[Region]]:
@@ -490,13 +506,16 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
         if key == "?":
             findings.append(Finding("inline-hook", "high", f"{n} rewritten in memory", f"{names}: their first bytes changed",
                                     hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1562", ev))
-        elif key.startswith("@") and _chromium_sandbox(proc, hs):
-            # low, not info: malware hiding behind the same pattern still shows up in a normal scan
-            findings.append(Finding("inline-hook", "low", f"{n} redirected by Chromium's sandbox",
+        elif key.startswith("@") and (why := _chromium_sandbox(proc, hs)):
+            # low, not info: malware hiding behind the same pattern still shows up in a normal scan; medium when
+            # nothing but a name or two files says this is Chromium
+            findings.append(Finding("inline-hook", "medium" if why.endswith(CHROMIUM_UNVERIFIED) else "low",
+                                    f"{n} redirected by Chromium's sandbox",
                                     f"{names} jump to private memory at {key[1:]}: the sandbox broker routes these "
                                     "ntdll calls through its policy checks in every sandboxed Chromium/Electron child "
                                     "(expected)", hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1055",
-                                    {**ev, "lowered_by": "only ntdll functions Chromium's sandbox intercepts, in a Chromium process"}))
+                                    {**ev, "lowered_by": "only ntdll functions Chromium's sandbox intercepts, in a Chromium "
+                                                         f"process: {why}"}))
         elif key.startswith("@"):
             findings.append(Finding("inline-hook", "critical", f"{n} hooked into memory no file stands behind",
                                     f"{names} now jump to private memory at {key[1:]}: injected code runs before the real function",

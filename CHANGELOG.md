@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Security
+- A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
+  `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
+  or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program
+  with the V8 files, is at an install location (the rule of the JIT entry below); otherwise `medium`, with "Chromium
+  by name only; location not verified" in `evidence.lowered_by`. Per-user Chrome and Electron apps' broker hooks
+  show `medium`.
 - A JIT engine's or JIT host's name alone no longer lowers a severity fully. A process named `node.exe` or
   `powershell.exe` from a user folder, or one that loads a `clr.dll` from `%TEMP%`, had a stack return into private
   memory reported as `info` (after a call) or `low` (masked) instead of `critical`, and executable memory as `info`.

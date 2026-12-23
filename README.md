@@ -91,7 +91,7 @@ I ran it on my everyday Windows 11 PC, without administrator rights. It opened 8
 
 - **1 critical:** `asus_framework.exe`. ASUS's Armoury framework rewrites 7 `ntdll` functions (`NtOpenProcess`, `NtMapViewOfSection`…) into jumps to private memory. That is legitimate software doing exactly what malware does. ghost-hunter cannot judge intent; it shows you where to look.
 - **Medium, attributed:** Windhawk theme mods hooking 38 functions in nearly every process, RivaTuner's overlay hooking `dxgi.dll`, and Discord's voice module hooking thread APIs.
-- **Low:** Chrome, Discord and Claude (all Chromium) hooking their own `ntdll`. That is Chromium's sandbox.
+- **Low:** Chrome, Discord and Claude (all Chromium) hooking their own `ntdll`. That is Chromium's sandbox. (Measured before the install-location check: per-user installs such as Discord now show `medium`, see Limits.)
 
 On a clean machine, as administrator, the picture is quiet. CI scans every process on GitHub's Windows runner: 130 processes in 16 seconds, **0 critical, 0 high, 0 medium** (7 low and 14 info, all JIT and runtime memory). That was before the stack check: with 0.2.0 the same scan gave 172 `medium` "sleeping code" findings, all in the runner's own two .NET processes. .NET keeps data in pages it reserved as executable, and pointers to that data were taken for return addresses. In 0.3.0 a JIT host's pointer-aligned values are not taken as return addresses into such memory, and what remains is `low`.
 
@@ -142,6 +142,7 @@ There are 74 tests:
   - **No JIT.** `critical` as before.
   
   Malware inside a genuine JIT host (shellcode in a real `powershell.exe`) still gets JIT-level severities: the lowering applies to the whole process, not to the frames the runtime owns. The evidence always names the reason. In a JIT host, a sleep-masked return address that happens to be 8-byte aligned is skipped as a pointer (about one return address in eight is).
+- **Chromium's sandbox is recognised the same way.** A hook of one of the ntdll functions Chromium's broker intercepts, into private memory, is `low` when a Chromium module (`chrome.dll`, `msedge.dll`, `libcef.dll`, `chrome_elf.dll`, `msedge_elf.dll`) or V8's files next to the program are at an install location by the rule above. Otherwise it is `medium`: "Chromium by name only; location not verified". That includes per-user Chrome and Electron apps (VS Code's default install, Discord, Obsidian). Any other hook into private memory is `critical`.
 - **Security products that hook through code of their own** (not a plain jump into their DLL) are reported as hooks into memory no file stands behind, like the ASUS case above. A thread waiting inside a hook whose stub leads into a DLL is reported with the hook, not again as a stack return.
 - **A thread whose start address is no longer mapped is not reported**, as in 0.2.0.
 - **The memory map is read in full.** A process can make it as long as its committed memory allows; 250,000 regions (1 GB committed) took 4.4 s and 75 MB to scan.

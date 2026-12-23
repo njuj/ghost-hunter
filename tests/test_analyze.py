@@ -1,9 +1,12 @@
 """The analysis on made-up process snapshots: every check, and the normal cases it must leave alone.
 Runs on any OS."""
 
+import os
 import struct
 import sys
+import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -153,20 +156,23 @@ class Hooks(unittest.TestCase):
         self.assertEqual(rules(found), [("inline-hook", "critical")])     # the landing memory is not reported twice
         self.assertIn("fake.dll!DoWork", found[0].detail)
 
-    def _sandboxed(self, export: str, chromium: bool):
+    CHROME = r"C:\Program Files\Google\Chrome\Application\120.0.6099.71\chrome.dll"
+
+    def _sandboxed(self, export: str, chromium: bool, chrome: str = CHROME, exe: str = EXE):
         """A child process whose ntdll stub jumps into private memory, the way Chromium's broker patches it."""
         mem = Memory()
-        ntdll, chrome, CHROME_BASE = r"C:\Windows\System32\ntdll.dll", r"C:\app\chrome.dll", DLL_BASE + 0x10000000
+        ntdll, CHROME_BASE = r"C:\Windows\System32\ntdll.dll", DLL_BASE + 0x10000000
         nt_pe = make_pe(DLL_CODE, relocs=[0x1010], exports={export: 0x1000, "Other": 0x1020})
-        exe, nt = load(mem, EXE_BASE, EXE_PE), load(mem, DLL_BASE, nt_pe)
-        regions = image_regions(EXE_BASE, EXE, exe) + image_regions(DLL_BASE, ntdll, nt)
-        files = {EXE.lower(): EXE_PE, ntdll.lower(): nt_pe}
+        exe_path, exe = exe, load(mem, EXE_BASE, EXE_PE)
+        nt = load(mem, DLL_BASE, nt_pe)
+        regions = image_regions(EXE_BASE, exe_path, exe) + image_regions(DLL_BASE, ntdll, nt)
+        files = {exe_path.lower(): EXE_PE, ntdll.lower(): nt_pe}
         if chromium:
             regions += image_regions(CHROME_BASE, chrome, load(mem, CHROME_BASE, DLL_PE))
             files[chrome.lower()] = DLL_PE
         mem.put(HEAP, b"\xc3" * 0x1000)
         regions.append(Region(HEAP, 0x1000, HEAP, RX, RX, MEM_PRIVATE))
-        proc = Process(4242, "app.exe", EXE, regions, [], EXE_BASE, False, mem.read, mem.private_pages)
+        proc = Process(4242, "app.exe", exe_path, regions, [], EXE_BASE, False, mem.read, mem.private_pages)
         mem.write(DLL_BASE + 0x1000, b"\xff\x25\x00\x00\x00\x00" + HEAP.to_bytes(8, "little"))
         return analyze(proc, Context(read_file=lambda p: files[p.lower()]))
 
@@ -174,6 +180,29 @@ class Hooks(unittest.TestCase):
         found = self._sandboxed("NtOpenFile", chromium=True)
         self.assertEqual(rules(found), [("inline-hook", "low")])
         self.assertIn("Chromium's sandbox", found[0].title)
+        self.assertIn(f"chrome.dll is loaded from {self.CHROME}", found[0].evidence["lowered_by"])
+
+    def test_chromium_by_name_or_files_only_is_medium(self):
+        # e4-field's review of unit 04 (M2): a chrome.dll / chrome_elf.dll / libcef.dll loaded from any folder, or
+        # two V8 files (even empty) next to the program, made a broker-style ntdll hook into private memory low
+        for chrome in (r"C:\app\chrome.dll", r"C:\Users\v\AppData\Local\Temp\x\chrome_elf.dll",
+                       r"D:\Program Files\Google\Chrome\Application\120.0.6099.71\chrome.dll"):
+            with self.subTest(chrome=chrome):
+                found = self._sandboxed("NtOpenFile", chromium=True, chrome=chrome)
+                self.assertEqual(rules(found), [("inline-hook", "medium")])
+                self.assertTrue(found[0].evidence["lowered_by"].endswith("Chromium by name only; location not verified"))
+        with tempfile.TemporaryDirectory() as tmp:
+            for marker in ("snapshot_blob.bin", "icudtl.dat"):
+                (Path(tmp) / marker).write_bytes(b"")                       # synthetic, empty
+            found = self._sandboxed("NtOpenFile", chromium=False, exe=os.path.join(tmp, "app.exe"))
+            self.assertEqual(rules(found), [("inline-hook", "medium")])
+            self.assertIn("V8 files next to the program", found[0].evidence["lowered_by"])
+        exe = r"C:\Program Files\Some App\app.exe"                      # Program Files is not written: lookup mocked
+        with mock.patch("ghosthunter.analyze.os.path.exists",
+                        lambda p: p.lower() in (r"c:\program files\some app\snapshot_blob.bin",
+                                                r"c:\program files\some app\icudtl.dat")):
+            found = self._sandboxed("NtOpenFile", chromium=False, exe=exe)
+        self.assertEqual(rules(found), [("inline-hook", "low")])
 
     def test_same_hook_outside_chromium_or_on_other_function_stays_critical(self):
         self.assertEqual(rules(self._sandboxed("NtOpenFile", chromium=False)), [("inline-hook", "critical")])

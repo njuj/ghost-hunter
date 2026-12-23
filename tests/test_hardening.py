@@ -34,6 +34,13 @@ DIRS, SECTIONS = 0x80 + 24 + 112, 0x80 + 24 + 240          # data directories an
 TARGET = Path(__file__).resolve().parent / "target.py"
 
 
+
+def clr_header(mem, base: int, rva: int = 0x3800, size: int = 0x48, cb: int = 0x48, major: int = 2):
+    """Data directory 14 of the image mapped at `base`, and an IMAGE_COR20_HEADER at `rva` (cb, runtime version)."""
+    mem.write(base + DIRS + 14 * 8, struct.pack("<II", rva, size))
+    if rva:                                          # rva 0: the directory points at the image's own headers
+        mem.put(base + rva, struct.pack("<IHH", cb, major, 5).ljust(0x48, b"\0"))
+
 class CountingMemory(Memory):
     def __init__(self):
         super().__init__()
@@ -226,8 +233,8 @@ class JitHosts(unittest.TestCase):
                   for i, m in enumerate(modules)]
         proc, _, _ = make_process(mem, extra=[Region(HEAP, 0x1000, HEAP, RWX, RW, MEM_PRIVATE)] + images,
                                   threads=[Thread(5, DLL_BASE + 0x1000, 0x30000000)], name=name, path=path)
-        if clr:                                      # the program is a .NET assembly: a CLR header (data directory 14)
-            mem.write(EXE_BASE + DIRS + 14 * 8, struct.pack("<II", 0x2000, 0x48))
+        if clr:                                      # the program is a .NET assembly
+            clr_header(mem, EXE_BASE, **(clr if isinstance(clr, dict) else {}))
         from test_analyze import DLL_PE
         known = {path.lower(): EXE_PE, DLL.lower(): DLL_PE}
 
@@ -278,7 +285,10 @@ class JitHosts(unittest.TestCase):
         # only a program that is itself a .NET assembly (or at an install location) gets it
         for path, clr, severity in ((r"C:\Users\v\Downloads\evil.exe", False, "medium"),
                                     (r"C:\Users\v\Downloads\evil.exe", True, "low"),
-                                    (r"C:\Program Files\Some App\app.exe", False, "low")):
+                                    (r"C:\Program Files\Some App\app.exe", False, "low"),
+                                    # q5-qa review of 04 (M2): a data directory 14 that is not a COR20 header
+                                    (r"C:\Users\v\Downloads\evil.exe", {"size": 1}, "medium"),
+                                    (r"C:\Users\v\Downloads\evil.exe", {"rva": 0}, "medium")):
             with self.subTest(path=path, clr=clr):
                 found = self.masked(HEAP + 0x17, "app.exe", path, (SYS, CLRJIT), clr)
                 self.assertEqual(rules(found), [("stack-return", severity)])
@@ -340,7 +350,7 @@ class Evidence(unittest.TestCase):
         proc, mem, ctx = make_process(mem, extra=rwx + [engine, ntdll],
                                       files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE, clr.lower(): DLL_PE,
                                              SYS.lower(): DLL_PE})
-        mem.write(EXE_BASE + DIRS + 14 * 8, struct.pack("<II", 0x2000, 0x48))   # a .NET program (CLR header)
+        clr_header(mem, EXE_BASE)                                              # a .NET program
         self.assertIn("clrjit.dll is loaded", analyze(proc, ctx)[0].evidence["lowered_by"])
 
 

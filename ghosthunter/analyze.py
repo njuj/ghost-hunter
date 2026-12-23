@@ -133,23 +133,43 @@ def _installed(proc: Process, path: str | None) -> bool:
 DOTNET_RUNTIMES = {"clr.dll", "clrjit.dll", "coreclr.dll", "mscorwks.dll"}
 
 
+def _il_only(proc: Process, m: Module, pe: pelib.PE) -> bool:
+    """The file's data directory 14 leads, in the mapped image, to a COR20 header (cb 0x48) flagged IL-only."""
+    if len(pe.dirs) <= 14 or not pe.dirs[14][1] or pe.dirs[14][0] + 0x48 > m.size:
+        return False
+    cor = proc.read(m.base + pe.dirs[14][0], 0x14)
+    return len(cor) == 0x14 and struct.unpack_from("<I", cor)[0] == 0x48 and bool(struct.unpack_from("<I", cor, 0x10)[0] & 1)
+
+
+def _cor20(proc: Process, m: Module) -> str:
+    """Why module `m`'s mapped header leads to an IMAGE_COR20_HEADER, or '': data directory 14 inside the image,
+    cb 0x48 and MajorRuntimeVersion 2, read from memory. A forger can write such a header; a stray dir-14 entry
+    (size 1, rva 0) is not one."""
+    try:
+        pe = pelib.parse(proc.read(m.base, 0x1000))
+    except (pelib.PEError, struct.error):
+        return ""
+    if len(pe.dirs) <= 14:
+        return ""
+    rva, size = pe.dirs[14]
+    if not (0 < rva and rva + 0x48 <= min(m.size, pe.size_of_image) and size >= 0x48):
+        return ""
+    head = proc.read(m.base + rva, 6)
+    if len(head) < 6 or struct.unpack("<IH", head) != (0x48, 2):
+        return ""
+    return f"{m.name} has a CLR header (COR20 at RVA {rva:#x}, read from memory)"
+
+
 def _managed(proc: Process) -> str:
-    """An image with a CLR header (data directory 14, read from memory) that is the program, or lies in the
-    program's folder (a .NET app started by its apphost maps its own assembly as an image there), or ''."""
+    """An image with a CLR header that is the program, or is the program's own name with .dll in its folder (the
+    assembly a .NET apphost maps: app.exe runs app.dll, measured on .NET 8), or ''."""
     exe = _normal(proc.path)
     if not exe:
         return ""
-    folder = ntpath.dirname(exe)
+    stem = ntpath.splitext(exe)[0] + ".dll"
     for m in proc.modules:
-        p = _normal(m.path)
-        if p != exe and ntpath.dirname(p) != folder:
-            continue
-        try:
-            pe = pelib.parse(proc.read(m.base, 0x1000))
-        except (pelib.PEError, struct.error):
-            continue
-        if len(pe.dirs) > 14 and pe.dirs[14][1]:
-            return f"{m.name} has a CLR header"
+        if _normal(m.path) in (exe, stem) and (why := _cor20(proc, m)):
+            return why
     return ""
 
 
@@ -498,9 +518,9 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
         if not dirty:
             continue
         lpath = m.path.lower()
-        # a 64-bit process maps a PE32 image (an IL-only .NET assembly) without applying its x86 relocations: its
-        # x86 code never runs there, so its expected bytes are the file's, at whatever base (S1c, measured)
-        load = pe.image_base if not pe.is64 and not proc.wow64 else m.base
+        # a 64-bit process maps an IL-only PE32 (a .NET assembly) without applying its x86 relocations: its x86
+        # code never runs there, so its expected bytes are the file's, at whatever base (S1c, measured)
+        load = pe.image_base if not pe.is64 and not proc.wow64 and _il_only(proc, m, pe) else m.base
         if lpath not in ctx.tables or any((lpath, load, s.rva) not in ctx.images for s, *_ in dirty):
             end = max([pe.size_of_headers, *(s.raw_ptr + s.raw_size for s in pe.sections)])
             full = ctx.image(m.path, end) if end <= MAX_IMAGE_FILE else None
@@ -749,7 +769,7 @@ def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None,
         ev = {"threads": tids, "return_address": f"{h['ret']:#x}", "after_call": not h["masked"],
               "protect": prot_name(r.protect), "alloc_protect": prot_name(r.alloc_protect)}
         level = ""
-        if base in sandboxed:
+        if jit and base in sandboxed:
             # the broker's thunks, not a JIT heap: the V8-heap reason does not apply, the hook's own level does
             ev.update(lowered_by=f"the allocation a hook lowered as Chromium's sandbox leads into: {sandboxed[base]}",
                       not_measured="returns into the sandbox broker's memory were not measured on real Chrome children")

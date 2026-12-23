@@ -41,9 +41,10 @@ def code(ret_off=None, head=b"", size=0x1000):
     return bytes(b)
 
 
-def scan(host, allocs=(), threads=(), stack=(), hooks=(), iat=None):
+def scan(host, allocs=(), threads=(), stack=(), hooks=(), iat=None, cor20=None):
     """allocs: [(base, alloc_protect, protect, bytes)] private; threads: [(tid, start)] besides thread 5, whose stack
-    holds `stack`; hooks: [(ntdll export, destination)]; iat: a destination for the program's first import slot"""
+    holds `stack`; hooks: [(ntdll export, destination)]; iat: a destination for the program's first import slot;
+    cor20: (index in the host's modules, clr_header-style overrides): that module gets a PE header and a COR20"""
     name, path, mods = HOSTS[host]
     mem = Memory()
     nt_pe = make_pe(DLL_CODE, relocs=[0x1010], exports=EXPORTS)
@@ -55,6 +56,12 @@ def scan(host, allocs=(), threads=(), stack=(), hooks=(), iat=None):
     regions = image_regions(EXE_BASE, path, load(mem, EXE_BASE, exe_pe)) + image_regions(NT_BASE, NT, load(mem, NT_BASE, nt_pe))
     regions += [Region(0x7FFB00000000 + i * 0x100000, 0x1000, 0x7FFB00000000 + i * 0x100000, 0x80, R, MEM_IMAGE, m)
                 for i, m in enumerate(mods)]
+    if cor20 is not None:
+        i, kw = cor20
+        base, hdr = 0x7FFB00000000 + i * 0x100000, bytearray(make_pe(b"\x90")[:0x200])
+        struct.pack_into("<II", hdr, 0x80 + 24 + 112 + 14 * 8, kw.get("rva", 0x400), kw.get("size", 0x48))
+        mem.put(base, bytes(hdr))
+        mem.put(base + 0x400, struct.pack("<IHH", kw.get("cb", 0x48), kw.get("major", 2), 5).ljust(0x48, b"\0"))
     for base, ap, p, data in allocs:
         mem.put(base, data)
         regions.append(Region(base, len(data), base, ap, p, MEM_PRIVATE))
@@ -178,6 +185,15 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
         self.assertIn("is not at an install location and has no CLR header",
                       [f for f in found if f.rule == "stack-return"][0].evidence["lowered_by"])
 
+    def test_outside_a_jit_host_a_return_into_sandbox_hook_memory_stays_critical(self):
+        # q5-qa review of 05 (gh1_broker_nonjit): rundll32 with the genuine chrome_elf.dll (a Chromium module, not a
+        # JIT one) and an NtOpenFile hook into private code was critical on phase 4 and 04, low on 05
+        HOSTS["rundll32"] = ("rundll32.exe", r"C:\Windows\System32\rundll32.exe",
+                             [r"C:\Program Files\Google\Chrome\Application\chrome_elf.dll"])
+        self.addCleanup(HOSTS.pop, "rundll32")
+        found = scan("rundll32", [(A1, RX, RX, code(0x105))], hooks=[("NtOpenFile", A1 + 0x40)], stack=[A1 + 0x105])
+        self.assertEqual([f.severity for f in found if f.rule == "stack-return"], ["critical"])
+
     def test_a_return_into_an_unverified_chromiums_broker_memory_is_medium_like_its_hook(self):
         HOSTS["chrome-temp"] = ("chrome.exe", r"C:\Users\v\AppData\Local\Temp\c\chrome.exe",
                                 [r"C:\Users\v\AppData\Local\Temp\c\chrome.dll"])
@@ -185,6 +201,23 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
         found = scan("chrome-temp", [(A1, RX, RX, code(0x105))], hooks=[("NtOpenFile", A1 + 0x40)], stack=[A1 + 0x105])
         self.assertEqual(sorted(r for r in rules(found) if r[0] != "unbacked-exec"),
                          [("inline-hook", "medium"), ("stack-return", "medium")])
+
+    def test_only_the_programs_own_assembly_with_a_real_cor20_header_lends_trust(self):
+        # q5-qa review of 04: M1, a CLR-header DLL dropped next to the program under another name restored full
+        # trust; M2, any non-zero data directory 14 counted as a CLR header (size 1, rva 0)
+        exe = r"C:\Users\v\AppData\Local\App\app.exe"
+        coreclr = r"C:\Program Files\dotnet\shared\Microsoft.NETCore.App\8.0.11\coreclr.dll"
+        self.addCleanup(HOSTS.pop, "apphost", None)
+        for dll, cor, level in (("app.dll", {}, "info"), ("evil.dll", {}, "medium"), ("app.dll", {"size": 1}, "medium"),
+                                ("app.dll", {"rva": 0}, "medium"), ("app.dll", {"cb": 0}, "medium"),
+                                ("app.dll", {"major": 1}, "medium")):
+            with self.subTest(dll=dll, cor=cor):
+                HOSTS["apphost"] = ("app.exe", exe, [coreclr, exe[:-7] + dll])
+                found = scan("apphost", [(A2, RX, RX, code(0x205))], stack=[A2 + 0x205], cor20=(1, cor))
+                ret, = [f for f in found if f.rule == "stack-return"]
+                self.assertEqual(ret.severity, level)
+                if level == "info":
+                    self.assertIn("app.dll has a CLR header (COR20 at RVA 0x400", ret.evidence["lowered_by"])
 
     def test_controls_the_same_cases_without_a_jit_and_the_sandbox_case_alone(self):
         found = scan("native", [(A1, RX, RX, code())], threads=[(7, A1 + 0x10)])

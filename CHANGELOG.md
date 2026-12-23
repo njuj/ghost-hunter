@@ -33,6 +33,15 @@
   Measured on dumps of processes the probes started themselves: all 10 PE32 images held their file's bytes at
   their relocation site. The expected image is now the file's unrelocated bytes there; any other byte is still a
   change (docs in the phase-5 S1c note).
+- The CLR-header trust of the change above (q5-qa review, M1 and M2): any image with a CLR header in the program's
+  folder counted, so a DLL dropped next to it restored full trust; now only `<program name>.dll`, the apphost's
+  assembly. And any non-zero data directory 14 counted as a CLR header (size 1, rva 0); now it must lead to a COR20
+  header inside the image with cb 0x48 and runtime version 2. README Limits names what still regains trust.
+- The broker-memory grading of the change above lowered a return into a sandbox hook's destination also in a
+  process that is no JIT host (rundll32.exe with the genuine chrome_elf.dll: critical before, `low` after; q5-qa
+  gh1_broker_nonjit). It applies in a JIT host only now; elsewhere that return is `critical` again.
+- The PE32 rule of the change above applies only to images whose COR20 header (in memory, cb 0x48) is flagged
+  IL-only, which is what was measured; a native PE32 is compared relocated as before.
 - A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
   `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
   or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program

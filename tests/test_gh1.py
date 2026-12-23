@@ -156,9 +156,14 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
         # q5-qa review of unit 01 (M3): the hook was low ("expected") and a return after a call into its destination
         # critical ("injected") on the same memory. The broker's memory is judged as the hook is: phase 4's level
         found = scan("chrome", [(A1, RX, RX, code(0x105))], hooks=[("NtOpenFile", A1 + 0x40)], stack=[A1 + 0x105])
-        self.assertEqual(sorted(rules(found)), [("inline-hook", "low"), ("stack-return", "info")])
+        # q5-qa R1 (review of 01-03): at the hook's level, not the V8 heap's info (that memory is the broker's thunks)
+        self.assertEqual(sorted(rules(found)), [("inline-hook", "low"), ("stack-return", "low")])
         ret = [f for f in found if f.rule == "stack-return"][0]
-        self.assertIn("JIT engine", ret.evidence["lowered_by"])
+        self.assertIn("a hook lowered as Chromium's sandbox leads into", ret.evidence["lowered_by"])
+        self.assertIn("not measured on real Chrome children", ret.evidence["not_measured"])
+        # masked, and 8-byte aligned (the JIT's object-pointer skip does not apply to the broker's memory)
+        found = scan("chrome", [(A1, RWX, RW, code())], hooks=[("NtOpenFile", A1 + 0x40)], stack=[A1 + 0x100])
+        self.assertEqual(sorted(rules(found)), [("inline-hook", "low"), ("stack-return", "low")])
         # a non-sandbox hook into the same memory: both critical, as before
         found = scan("chrome", [(A1, RX, RX, code(0x105))], hooks=[("NtWriteVirtualMemory", A1 + 0x40)], stack=[A1 + 0x105])
         self.assertEqual(sorted(rules(found)), [("inline-hook", "critical"), ("stack-return", "critical")])
@@ -172,6 +177,14 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
         self.assertEqual(sorted(rules(found)), [("stack-return", "medium"), ("unbacked-exec", "low")])  # 03: info, info
         self.assertIn("is not at an install location and has no CLR header",
                       [f for f in found if f.rule == "stack-return"][0].evidence["lowered_by"])
+
+    def test_a_return_into_an_unverified_chromiums_broker_memory_is_medium_like_its_hook(self):
+        HOSTS["chrome-temp"] = ("chrome.exe", r"C:\Users\v\AppData\Local\Temp\c\chrome.exe",
+                                [r"C:\Users\v\AppData\Local\Temp\c\chrome.dll"])
+        self.addCleanup(HOSTS.pop, "chrome-temp")
+        found = scan("chrome-temp", [(A1, RX, RX, code(0x105))], hooks=[("NtOpenFile", A1 + 0x40)], stack=[A1 + 0x105])
+        self.assertEqual(sorted(r for r in rules(found) if r[0] != "unbacked-exec"),
+                         [("inline-hook", "medium"), ("stack-return", "medium")])
 
     def test_controls_the_same_cases_without_a_jit_and_the_sandbox_case_alone(self):
         found = scan("native", [(A1, RX, RX, code())], threads=[(7, A1 + 0x10)])

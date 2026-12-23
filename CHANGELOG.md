@@ -23,6 +23,10 @@
   trust from a JIT or Chromium DLL now needs the program at an install location too, or for the .NET runtimes a
   CLR header in the program's image or in an image in its folder (per-user .NET apps keep it); otherwise the
   by-name level applies, with the reason in the evidence.
+- A return into the memory a hook lowered as Chromium's sandbox leads into is graded as that hook: `low`, or
+  `medium` when Chromium is known by name only, with `not_measured` in the evidence (q5-qa, R1). It was the JIT
+  host's `info`, from the V8-heap reason, which does not apply to the broker's thunks; an 8-byte aligned masked
+  return there is no longer skipped as a JIT object pointer. README: the test count is 91 (it said 74).
 - A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
   `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
   or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program

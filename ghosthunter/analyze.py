@@ -682,12 +682,14 @@ def call_before(prefix: bytes) -> bool:
             or (p[-6] == 0xFF and 0x90 <= p[-5] <= 0x97))                   # call [reg+disp32]
 
 
-def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None) -> list[Finding]:
+def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None,
+                 sandboxed: dict[int, str] | None = None) -> list[Finding]:
     """Walk each thread's stack for return addresses into private memory. A sleeping implant can start its
     threads inside a real DLL and hide its code while it waits, but the way back into that code has to stay
     on the stack. Read-only: the stack is read from the TEB's bounds, no thread is suspended. `marked`:
-    allocations (base -> why) that a JIT engine in the process does not explain, so nothing there is lowered."""
-    marked = marked or {}
+    allocations (base -> why) that a JIT engine in the process does not explain, so nothing there is lowered.
+    `sandboxed`: allocations a hook lowered as Chromium's sandbox leads into (base -> why), graded as that hook is."""
+    marked, sandboxed = marked or {}, {b: w for b, w in (sandboxed or {}).items() if b not in (marked or {})}
     if proc.wow64:
         return []                                       # shortcut: 32-bit stacks not walked, add if WOW64 matters
     hits: dict[int, dict] = {}
@@ -718,7 +720,7 @@ def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None) 
                 continue                                # a return address always follows a call, never starts a block
             if not (r.executable or r.alloc_protect & EXECUTABLE):
                 continue                                # a pointer to data, not a way back into code
-            if jit and not r.executable and v % 8 == 0 and r.alloc_base not in marked:
+            if jit and not r.executable and v % 8 == 0 and r.alloc_base not in marked and r.alloc_base not in sandboxed:
                 continue                                # .NET keeps data in RWX-reserved pages: aligned values are object pointers
             if r.executable:
                 if v not in called:
@@ -743,21 +745,27 @@ def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None) 
         who = f"thread{'s' if n > 1 else ''} {', '.join(map(str, tids[:8]))}"
         ev = {"threads": tids, "return_address": f"{h['ret']:#x}", "after_call": not h["masked"],
               "protect": prot_name(r.protect), "alloc_protect": prot_name(r.alloc_protect)}
-        if jit and base in marked:
+        level = ""
+        if base in sandboxed:
+            # the broker's thunks, not a JIT heap: the V8-heap reason does not apply, the hook's own level does
+            ev.update(lowered_by=f"the allocation a hook lowered as Chromium's sandbox leads into: {sandboxed[base]}",
+                      not_measured="returns into the sandbox broker's memory were not measured on real Chrome children")
+            level = "medium" if sandboxed[base].endswith(CHROMIUM_UNVERIFIED) else "low"
+        elif jit and base in marked:
             ev.update(jit_engine=f"JIT engine: {jit}", not_lowered=marked[base])
         elif jit:
             ev["lowered_by"] = f"JIT engine: {jit}"
         lowered = "lowered_by" in ev
         if h["masked"]:
             findings.append(Finding(
-                "stack-return", "critical" if not lowered else by_name or "low", "Sleeping code hidden as non-executable memory",
+                "stack-return", "critical" if not lowered else level or by_name or "low", "Sleeping code hidden as non-executable memory",
                 f"{who} will return to {h['ret']:#x}, in private {prot_name(r.protect)} memory that was allocated "
                 f"{prot_name(r.alloc_protect)}: the code was made non-executable while it waits, the way sleep-masking "
                 f"implants (Ekko, Foliage, Cobalt Strike sleep mask) hide from memory scanners",
                 h["ret"], r.size, proc.read(r.base, 32), "T1055", ev))
         else:
             findings.append(Finding(
-                "stack-return", "critical" if not lowered else by_name or "info",
+                "stack-return", "critical" if not lowered else level or by_name or "info",
                 f"{n} thread{'s' if n > 1 else ''} running " + ("JIT-compiled code" if lowered and not by_name
                                                                  else "code no file stands behind"),
                 f"{who} will return to {h['ret']:#x}, right after a call instruction in private "
@@ -787,7 +795,7 @@ def analyze(proc: Process, ctx: Context | None = None) -> list[Finding]:
     held = {**{b: f"a hook leads through this allocation into {owner}" if owner else
                "a hook or an import slot leads into this allocation" for b, owner in trampolines.items()
                if b not in sandboxed}, **marked}
-    for f in check_stacks(proc, jit, held):
+    for f in check_stacks(proc, jit, held, sandboxed):
         r = proc.region_at(f.address)
         if f.severity == "info" or r is None or r.alloc_base not in reported or "non-executable" in f.title:
             findings.append(f)

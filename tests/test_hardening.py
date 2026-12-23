@@ -8,6 +8,7 @@ Synthetic snapshots run on any OS. Live tests on Windows only read the test's ow
 import hashlib
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -72,6 +73,25 @@ def peak_mb(fn) -> float:
 
 
 class ForgedFileOnDisk(unittest.TestCase):
+    def test_damaged_dll_files_fail_only_as_the_caller_expects(self):
+        # Context._parse turns PEError and struct.error into "no file"; anything else would end a process's scan
+        good = make_pe(b"\x90" * 64 + b"\xc3", relocs=[0x1008, 0x1010], exports={"Run": 0x1000, "Go": 0x1010})
+        rnd = random.Random(21)
+        for _ in range(1500):
+            data = bytearray(good[:rnd.randrange(len(good))] if rnd.random() < .2 else good)
+            for _ in range(rnd.randrange(1, 20)):
+                if data:
+                    where = rnd.randrange(min(len(data), 0x400)) if rnd.random() < .6 else rnd.randrange(len(data))
+                    data[where] = rnd.randrange(256)
+            try:
+                p = pelib.parse(bytes(data))
+                p.exports(), p.iat_ranges(), list(p.relocations())
+                for s in p.sections[:4]:
+                    size = min(s.vsize or s.raw_size, 0x20000)
+                    self.assertEqual(len(p.section_image(s, 0x7FF600000000, size)), size)
+            except (pelib.PEError, struct.error):
+                pass
+
     def test_forged_relocation_size_reads_no_more_than_the_file(self):
         dll = forged(make_pe(b"\x90" * 0x1000, relocs=[0x1010]), DIRS + 5 * 8 + 4, "<I", 64 << 20)
         self.assertLess(peak_mb(lambda: list(pelib.parse(dll).relocations())), 4)

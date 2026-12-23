@@ -10,6 +10,7 @@ import os
 import re
 import sys
 import time
+import traceback
 import unicodedata
 
 from . import __version__
@@ -164,6 +165,15 @@ def _same_bytes(path: str, data: bytes) -> bool:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote process data); 2, not 1 (findings)
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(clean(line), file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     for s in (sys.stdout, sys.stderr):   # a piped Windows console is cp1252: never crash on a glyph
         try:
             s.reconfigure(encoding="utf-8", errors="replace")

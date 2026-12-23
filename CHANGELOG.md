@@ -11,6 +11,12 @@
   instead, and a module deleted while mapped (`C:\$Extend\$Deleted\...`) is still a phantom (tests/test_paths.py).
 
 ### Output
+- Text output escapes lone surrogates and unassigned code points as well as control, format and separator
+  characters, and writes code points above U+FFFF as `\UXXXXXXXX` (they were `\u` plus five digits, which reads as
+  two characters). A usage error repeats the offending argument escaped (argparse printed it raw), and the
+  `--dump` folder is printed escaped.
+- An internal error ends with exit code 2 and its traceback printed escaped, one line at a time; it used to end
+  in a raw traceback with exit code 1, which means findings.
 - `--dump` opens each file exclusively and never overwrites one already in the folder: the same bytes are
   kept, other content is left alone and the block is listed under `incomplete:`. With `--json` the report gains
   `dumps`: each copy's file, SHA-256, pid, process, rule, address, allocation start, requested and read size.

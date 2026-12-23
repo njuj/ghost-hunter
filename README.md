@@ -60,7 +60,7 @@ ghost-hunter --dump out/           # also save suspicious regions (feed them to 
 ghost-hunter --json                # for scripts and SIEMs
 ```
 
-Run it from an elevated prompt to include other users' and system processes. Protected processes (PPL, such as antivirus engines) cannot be opened from user mode by anyone. Exit codes: `0` nothing at or above `--fail-on` (default `high`), `1` findings, `2` it could not run.
+Run it from an elevated prompt to include other users' and system processes. Protected processes (PPL, such as antivirus engines) cannot be opened from user mode by anyone. Exit codes: `0` nothing at or above `--fail-on` (default `high`), `1` findings, `2` it could not run (also an internal error: its traceback is printed escaped to stderr, never exit `1`).
 
 With `--json`, every finding carries `evidence`: the facts it rests on (the allocation, its protections, the threads, the hooked functions and where they lead) and, when the severity was lowered, `lowered_by` with the reason (`JIT engine: clrjit.dll is loaded`, `the hooks lead into a DLL mapped from a file`…). A process whose name alone made it a JIT host says so. Each process has `complete` and `limits`, listing anything a limit stopped it from examining; the text report prints those as `incomplete:` lines. The JSON is `schema_version` 2; every key of 0.2.0 is still there.
 

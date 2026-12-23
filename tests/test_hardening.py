@@ -289,6 +289,23 @@ class Output(unittest.TestCase):
         for c in "C:\\Program Files\\\u00e9\\\u4e2d.dll\ue000":     # letters and private use (Co) are printed
             self.assertEqual(clean(c), c, hex(ord(c)))
 
+    def test_a_bug_is_an_escaped_traceback_and_exit_2_not_findings(self):
+        # e1-terminal's L-G1: main() had no catch-all, so a bug ended in a raw traceback and exit 1 (= findings)
+        from ghosthunter import cli
+        import contextlib, io
+        from unittest import mock
+        err = io.StringIO()
+        boom = RuntimeError("bad \x1b]0;T\x07 name \u202e\U000e0041 end")
+        with mock.patch.object(cli, "build_parser", side_effect=boom), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main([]), 2)
+        text = err.getvalue()
+        self.assertIn("Traceback (most recent call last):", text)
+        self.assertIn("RuntimeError: bad \\x1b]0;T\\x07 name \\u202e\\U000e0041 end", text)
+        self.assertFalse(any(c in text for c in "\x1b\x07\u202e\U000e0041"))
+        for stop in (KeyboardInterrupt(), SystemExit(3)):            # not bugs: not caught
+            with mock.patch.object(cli, "build_parser", side_effect=stop), self.assertRaises(type(stop)):
+                cli.main([])
+
     def test_a_usage_error_cannot_drive_the_terminal(self):
         # argparse repeats an unknown argument in its error; one starting with - is taken for an option
         from ghosthunter import cli

@@ -276,6 +276,31 @@ class Output(unittest.TestCase):
         self.assertIn("Do\\x1b[2J\\x0aFAKE LINE", out)
         self.assertIn("\\u202e", out)
 
+    def test_surrogates_unassigned_and_astral_format_characters_are_escaped(self):
+        # e5-qa (phase 4): Cs and Cn were printed (a lone surrogate became "?" on a UTF-8 stream, hiding what it
+        # was), and a tag character above U+FFFF was written as \\u plus five digits, which reads as two characters
+        from ghosthunter.cli import clean
+        import unicodedata
+        self.assertEqual(clean("a\udc80b"), "a\\udc80b")
+        self.assertEqual(clean("\U000e0041"), "\\U000e0041")
+        self.assertEqual(clean("\U0010ffff"), "\\U0010ffff")
+        for c in "\ufdd0\uffff" + "".join(c for c in "\u2065\u0378" if unicodedata.category(c) == "Cn"):
+            self.assertNotIn(c, clean(f"a{c}b"))
+        for c in "C:\\Program Files\\\u00e9\\\u4e2d.dll\ue000":     # letters and private use (Co) are printed
+            self.assertEqual(clean(c), c, hex(ord(c)))
+
+    def test_a_usage_error_cannot_drive_the_terminal(self):
+        # argparse repeats an unknown argument in its error; one starting with - is taken for an option
+        from ghosthunter import cli
+        import contextlib, io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            cli.main(["-\x1b]0;T\x07x", "--name", "a", "\u202ebad"])
+        self.assertEqual(stop.exception.code, 2)
+        self.assertNotIn("\x1b", err.getvalue())
+        self.assertNotIn("\u202e", err.getvalue())
+        self.assertIn("-\\x1b]0;T\\x07x", err.getvalue())
+
     def test_a_limit_is_printed_for_a_process_without_findings(self):
         proc, _, ctx = make_process()
         proc.limits.append("stacks of 3 threads not read")

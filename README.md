@@ -74,7 +74,7 @@ With `--json`, every finding carries `evidence`: the facts it rests on (the allo
 | `hollowed` | the image the PEB points to is private memory, or a different file from the one the process started from | T1055.012 |
 | `inline-hook` | an exported function rewritten into a jump (`jmp rel32`, `jmp [rip]`, `mov reg, imm; jmp reg`, `push; ret`), followed through trampolines to where it really lands | T1055 / T1056.004 |
 | `iat-hook` | import-table entries pointing into private memory instead of the DLL they import | T1055 |
-| `modified-code` | code pages that differ from the DLL on disk. It flags module stomping when kilobytes were overwritten | T1055 |
+| `modified-code` | code pages that differ from the DLL on disk, relocations applied (none for a PE32 image in a 64-bit process, such as an IL-only .NET assembly: the loader does not apply them there). It flags module stomping when kilobytes were overwritten | T1055 |
 | `phantom-module` | an image mapped from a file that no longer exists (doppelgänging, phantom DLL hollowing) | T1055.013 |
 | `stack-return` | a thread's stack returns into private code right after a `call`, even though the thread started inside a real DLL; or into memory allocated executable and now made non-executable while the thread waits (**sleep masking**: Ekko, Foliage, Cobalt Strike's sleep mask) | T1055 |
 | `unbacked-exec` | the remaining executable memory with no file behind it. It is `info` in JIT engines at their install location (see Limits), `low` elsewhere, and `medium` when it is writable too | |
@@ -105,7 +105,7 @@ The first version reported 1,324 criticals on my PC. Following the trampolines a
 python -m unittest discover -s tests -v
 ```
 
-There are 91 tests:
+There are 96 tests:
 
 - **On any OS:** the analysis runs on made-up process snapshots. This covers each check, plus the normal cases it must leave alone: relocated DLLs, threads starting in modules, JIT memory, data pointers in code sections, a program hooking itself, and heap pointers or call-less values on a stack.
 - **Hostile input** ([`tests/test_hardening.py`](tests/test_hardening.py)): DLL files whose sizes, relocation and delay-import tables were forged, 1,500 seeded random damages to a DLL file (each must parse or fail as the analysis expects), threads whose stack bounds name one stack many times or far too much memory, an import slot into an allocation whose first page was never committed, escape sequences in export names, module paths and process names, a security product's hook that a thread is waiting inside, and pointers into a JIT engine's heaps. Each of these tests fails on 0.2.0, apart from four guards (handles are closed, no invisible characters in the source, masked code outside JIT hosts stays critical, the seeded random damage).

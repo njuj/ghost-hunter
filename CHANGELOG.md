@@ -27,6 +27,12 @@
   `medium` when Chromium is known by name only, with `not_measured` in the evidence (q5-qa, R1). It was the JIT
   host's `info`, from the V8-heap reason, which does not apply to the broker's thunks; an 8-byte aligned masked
   return there is no longer skipped as a JIT object pointer. README: the test count is 91 (it said 74).
+- `modified-code` reported a PE32 image in a 64-bit process (an IL-only .NET assembly: System.Numerics.dll and
+  Microsoft.CSharp.dll from the GAC in PowerShell 5.1, eight framework assemblies and the app in .NET 8) as
+  changed in 2 bytes: the expected bytes had its x86 relocation applied, which the 64-bit loader never does.
+  Measured on dumps of processes the probes started themselves: all 10 PE32 images held their file's bytes at
+  their relocation site. The expected image is now the file's unrelocated bytes there; any other byte is still a
+  change (docs in the phase-5 S1c note).
 - A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
   `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
   or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program

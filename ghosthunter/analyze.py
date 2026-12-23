@@ -498,7 +498,10 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
         if not dirty:
             continue
         lpath = m.path.lower()
-        if lpath not in ctx.tables or any((lpath, m.base, s.rva) not in ctx.images for s, *_ in dirty):
+        # a 64-bit process maps a PE32 image (an IL-only .NET assembly) without applying its x86 relocations: its
+        # x86 code never runs there, so its expected bytes are the file's, at whatever base (S1c, measured)
+        load = pe.image_base if not pe.is64 and not proc.wow64 else m.base
+        if lpath not in ctx.tables or any((lpath, load, s.rva) not in ctx.images for s, *_ in dirty):
             end = max([pe.size_of_headers, *(s.raw_ptr + s.raw_size for s in pe.sections)])
             full = ctx.image(m.path, end) if end <= MAX_IMAGE_FILE else None
             if full is None:
@@ -509,11 +512,11 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
             exp = full.exports()
             ctx.tables[lpath] = (full.iat_ranges(), sorted(exp), exp)
             for s, start, size, _ in dirty:
-                if (lpath, m.base, s.rva) not in ctx.images:
-                    ctx.images[(lpath, m.base, s.rva)] = full.section_image(s, m.base, size)
+                if (lpath, load, s.rva) not in ctx.images:
+                    ctx.images[(lpath, load, s.rva)] = full.section_image(s, load, size)
         skip, export_rvas, exports = ctx.tables[lpath]
         for s, start, size, pages in dirty:
-            expected = ctx.images[(lpath, m.base, s.rva)]
+            expected = ctx.images[(lpath, load, s.rva)]
             for page in pages:
                 off = page - start
                 lo, hi = max(0, off), min(size, off + 0x1000)

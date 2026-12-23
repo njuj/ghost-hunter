@@ -184,7 +184,7 @@ class Hooks(unittest.TestCase):
         # q5-qa INFO-1 (phase 5): the genuine chrome.dll loaded by a program that is not at an install location
         found = self._sandboxed("NtOpenFile", chromium=True)
         self.assertEqual(rules(found), [("inline-hook", "medium")])
-        self.assertIn(r"but C:\app\app.exe is not at an install location", found[0].evidence["lowered_by"])
+        self.assertIn(r"but not from C:\app\app.exe's folder", found[0].evidence["lowered_by"])     # q5-qa F2
 
     def test_chromium_by_name_or_files_only_is_medium(self):
         # e4-field's review of unit 04 (M2): a chrome.dll / chrome_elf.dll / libcef.dll loaded from any folder, or

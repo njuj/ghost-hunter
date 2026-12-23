@@ -223,10 +223,16 @@ def is_chromium(proc: Process) -> str:
     named = ""
     for m in proc.modules:
         if m.name.lower() in CHROMIUM_MODULES:
-            if _installed(proc, m.path) and (uses := _program_uses(proc, m.name)):
+            # q5-qa F2: the DLL must sit in the program's folder or a version folder in it (chrome.exe beside
+            # <ver>\chrome.dll): any installed program can load chrome.dll from Program Files
+            folder = ntpath.dirname(_normal(proc.path))
+            beside = bool(folder) and folder in (ntpath.dirname(_normal(m.path)),
+                                                 ntpath.dirname(ntpath.dirname(_normal(m.path))))
+            if _installed(proc, m.path) and beside and (uses := _program_uses(proc, m.name)):
                 return f"{m.name} is loaded from {m.path} ({uses})"
             named = named or (f"{m.name} is loaded from {m.path}" + (
-                f", but {proc.path} is not at an install location" if _installed(proc, m.path) else ""))
+                "" if not _installed(proc, m.path) else f", but not from {proc.path}'s folder" if not beside else
+                f", but {proc.path} is not at an install location"))
     if proc.path and local_path(proc.path):
         folder = os.path.dirname(proc.path)
         try:
@@ -574,7 +580,13 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
                                 at = site
                             elif 0 <= was < pe.size_of_image:
                                 continue                             # an offset table filled in at run time: data
-                    if m.name.lower() in SELF_PATCHING:
+                    # q5-qa F3: a runtime's own patch only at its install location, and only when it stays inside
+                    # the module; a jump into private memory or another module is a hook, whatever wrote it
+                    own = m.name.lower() in SELF_PATCHING and _installed(proc, m.path)
+                    if own and target is not None:
+                        dest = resolve(proc, target)[0]
+                        own = dest is not None and m.base <= dest < m.base + m.size
+                    if own:
                         selfpatch[m.path] = selfpatch.get(m.path, 0) + (b - a)
                     elif target is not None or fn:
                         dest, chain = resolve(proc, target)
@@ -748,7 +760,8 @@ def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None,
                 continue                                # a return address always follows a call, never starts a block
             if not (r.executable or r.alloc_protect & EXECUTABLE):
                 continue                                # a pointer to data, not a way back into code
-            if jit and not r.executable and v % 8 == 0 and r.alloc_base not in marked and r.alloc_base not in sandboxed:
+            if jit.endswith(UNVERIFIED) and not r.executable and v % 8 == 0 and r.alloc_base not in marked \
+                    and r.alloc_base not in sandboxed:
                 continue                                # .NET keeps data in RWX-reserved pages: aligned values are object pointers
             if r.executable:
                 if v not in called:

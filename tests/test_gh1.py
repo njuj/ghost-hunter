@@ -234,6 +234,44 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
                 for f in found:
                     self.assertIn("memory shape not verified", f.evidence["uncertain"])
 
+    def test_chromiums_sandbox_needs_chromiums_layout(self):
+        # q5-qa F2 (review of 08): notepad with the genuine chrome.dll and an NtOpenFile hook into shellcode gave the
+        # hook low and a return there low; chrome.dll must sit beside the program or in a version folder of it
+        HOSTS["np-chrome"] = ("notepad.exe", r"C:\Windows\System32\notepad.exe",
+                              [r"C:\Program Files\Google\Chrome\Application\120.0.6099.71\chrome.dll"])
+        self.addCleanup(HOSTS.pop, "np-chrome")
+        found = scan("np-chrome", [(A1, RX, RX, code(0x105))], hooks=[("NtOpenFile", A1 + 0x40)], stack=[A1 + 0x105])
+        self.assertEqual(sorted(r for r in rules(found) if r[0] != "unbacked-exec"),
+                         [("inline-hook", "medium"), ("stack-return", "medium")])
+        hook, = [f for f in found if f.rule == "inline-hook"]
+        self.assertIn("but not from C:\\Windows\\System32\\notepad.exe's folder", hook.evidence["lowered_by"])
+
+    def test_a_runtimes_own_patch_is_info_only_inside_the_module_at_its_install_location(self):
+        # q5-qa F3 (gh1_selfpatch_hook): a jump into private memory written into clr.dll, or int3 in a clr.dll in
+        # Temp, was "patched its own code" (info) by name alone
+        from ghosthunter.model import Process as P, Region as Rg
+        from test_analyze import DLL_CODE, EXE as X, EXE_BASE as XB, EXE_PE as XPE
+        MB = 0x7FFB00000000
+        fw, temp = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clr.dll", r"C:\Users\v\AppData\Local\Temp\clr.dll"
+        jmp_out = b"\xff\x25\x00\x00\x00\x00" + (A1 + 0x10).to_bytes(8, "little")
+        jmp_in = b"\xff\x25\x00\x00\x00\x00" + (MB + 0x1020).to_bytes(8, "little")
+        for path, patch, want in ((fw, jmp_out, ("inline-hook", "critical")), (fw, b"\xcc" * 4, ("modified-code", "info")),
+                                  (fw, jmp_in, ("modified-code", "info")), (temp, b"\xcc" * 4, ("inline-hook", "high")),
+                                  (temp, jmp_out, ("inline-hook", "critical"))):
+            with self.subTest(path=path, patch=patch[:2]):
+                mem = Memory()
+                pe = make_pe(DLL_CODE, relocs=[0x1010], exports={"DoWork": 0x1000, "Other": 0x1020})
+                nt_pe = make_pe(DLL_CODE, relocs=[0x1010], exports=EXPORTS)
+                regions = (image_regions(XB, X, load(mem, XB, XPE)) + image_regions(MB, path, load(mem, MB, pe))
+                           + image_regions(NT_BASE, NT, load(mem, NT_BASE, nt_pe)))
+                mem.put(A1, b"\x90" * 0x1000)
+                regions.append(Rg(A1, 0x1000, A1, RX, RX, MEM_PRIVATE))
+                mem.write(MB + 0x1000, patch)
+                proc = P(4242, "app.exe", X, regions, [], XB, False, mem.read, mem.private_pages)
+                files = {X.lower(): XPE, path.lower(): pe, NT.lower(): nt_pe}
+                found = analyze(proc, Context(read_file=lambda f: files[f.lower()]))
+                self.assertEqual([r for r in rules(found) if r[0] != "unbacked-exec"], [want])
+
     def test_controls_the_same_cases_without_a_jit_and_the_sandbox_case_alone(self):
         found = scan("native", [(A1, RX, RX, code())], threads=[(7, A1 + 0x10)])
         self.assertEqual(rules(found), [("thread-start", "critical")])

@@ -254,7 +254,11 @@ class JitHosts(unittest.TestCase):
         return [f for f in analyze(proc, Context(read_file=read)) if f.rule == "stack-return"]
 
     def test_aligned_pointers_into_a_jit_heap_are_not_sleeping_code(self):
-        self.assertEqual(self.masked(HEAP + 0x40, "dotnet.exe"), [])
+        # q5-qa F1 (review of 08): in a runtime-trusted host the aligned skip hid a masked return entirely; it is
+        # medium with `uncertain` now. A host known by name only keeps the phase-4 skip (its level is medium anyway)
+        found = self.masked(HEAP + 0x40, "dotnet.exe")
+        self.assertEqual(trust(found), "trusted")
+        self.assertEqual(self.masked(HEAP + 0x40, "dotnet.exe", r"C:\Users\v\Downloads\dotnet.exe"), [])
 
     def test_a_return_address_in_a_jit_host_is_low_and_says_why(self):
         found = self.masked(HEAP + 0x17, "dotnet.exe")

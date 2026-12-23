@@ -3,6 +3,13 @@
 ## Unreleased
 
 ### Security
+- GH-1: a genuine JIT engine or Chromium process lowered findings in memory that something else marks as injected.
+  A thread start in private memory was `high` instead of `critical` in any JIT host; a stack return into an
+  allocation that a thread started in, that starts with a known stub, that holds a PE image, or that a hook or an
+  import slot leads into was `info` (after a call) or `low` (masked) next to the `critical` finding on the same
+  memory; and a hook of a Chromium-sandbox ntdll stub into such an allocation was `low`. A thread start is now
+  `critical` in every process, and nothing in such an allocation is lowered: the evidence has `jit_engine` and
+  `not_lowered` (why) instead of `lowered_by` (tests/test_gh1.py).
 - A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
   `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
   or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program

@@ -188,6 +188,30 @@ def _chromium_sandbox(proc: Process, hooks: list) -> str:
     return is_chromium(proc)
 
 
+def suspicious(proc: Process) -> dict[int, str]:
+    """Allocations (by base) that something besides being executable marks: a thread started there, or it starts
+    with a known stub or holds a PE image. A JIT engine in the process lowers nothing that lands in one of them."""
+    out: dict[int, str] = {}
+    for t in proc.threads:
+        r = proc.region_at(t.start)
+        if r is not None and r.type != MEM_IMAGE:
+            out.setdefault(r.alloc_base, f"thread {t.tid} started in this allocation")
+        elif r is None and proc.regions:
+            out.setdefault(t.start, f"thread {t.tid} started here")
+    longest = max(len(stub) for stub, _ in STUBS)
+    for base, regs in _allocations(proc).items():
+        exec_regs = [r for r in regs if r.executable]
+        if not exec_regs or base in out:
+            continue
+        head = proc.read(base, 0x1000)
+        if pelib.looks_like_pe(head) or pelib.headerless_pe(head):
+            out[base] = "the allocation holds a PE image"
+        elif any((proc.read(r.base, longest) if r.base - base >= len(head) else head[r.base - base:]).startswith(s)
+                 for r in exec_regs for s, _ in STUBS):
+            out[base] = "the allocation starts like known shellcode"
+    return out
+
+
 def _allocations(proc: Process) -> dict[int, list[Region]]:
     out: dict[int, list[Region]] = {}
     for r in proc.regions:
@@ -305,13 +329,17 @@ def check_private_code(proc: Process, jit: str, trampolines: dict[int, str] | No
                     hit = True
         if base in starts:
             tids = starts[base]
-            findings.append(Finding("thread-start", "high" if jit else "critical",
+            # never lowered for a JIT engine: runtimes start their threads in their own modules (none started
+            # elsewhere in powershell 5.1, coreclr 8 or node, 3 runs each, s1-security phase 5)
+            findings.append(Finding("thread-start", "critical",
                                     f"{len(tids)} thread{'s' if len(tids) > 1 else ''} started in memory no file stands behind",
                                     f"thread{'s' if len(tids) > 1 else ''} {', '.join(map(str, tids[:8]))} began in {kind} "
                                     f"{prots} memory at {base:#x} ({size:,} bytes): code injected and started with "
                                     f"CreateRemoteThread or a similar call" + (" (this process also runs a JIT engine)" if jit else ""),
                                     base, size, proc.read(base, 64), "T1055",
-                                    {**where, "threads": tids, **({"lowered_by": f"JIT engine: {jit}"} if jit else {})}))
+                                    {**where, "threads": tids, **({"jit_engine": f"JIT engine: {jit}", "not_lowered":
+                                     "a runtime starts its threads in its own modules, not in memory no file stands behind"}
+                                                                  if jit else {})}))
             hit = True
         if not hit and exec_regs:
             if base in trampolines:
@@ -402,8 +430,11 @@ def _pointer(proc: Process, addr: int, size: int) -> int | None:
     return val if val and proc.region_at(val) is not None else None
 
 
-def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, str] | None = None) -> list[Finding]:
+def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, str] | None = None,
+                  marked: dict[int, str] | None = None) -> list[Finding]:
+    """`marked`: suspicious(proc); a hook into one of those allocations is never lowered as Chromium's sandbox."""
     trampolines = {} if trampolines is None else trampolines
+    marked = suspicious(proc) if marked is None else marked
     findings: list[Finding] = []
     hooks: list[_Hook] = []
     patched: dict[str, list[tuple[Module, str, int, int]]] = {}
@@ -506,7 +537,7 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
         if key == "?":
             findings.append(Finding("inline-hook", "high", f"{n} rewritten in memory", f"{names}: their first bytes changed",
                                     hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1562", ev))
-        elif key.startswith("@") and (why := _chromium_sandbox(proc, hs)):
+        elif key.startswith("@") and (why := _chromium_sandbox(proc, hs)) and int(key[1:], 16) not in marked:
             # low, not info: malware hiding behind the same pattern still shows up in a normal scan; medium when
             # nothing but a name or two files says this is Chromium
             findings.append(Finding("inline-hook", "medium" if why.endswith(CHROMIUM_UNVERIFIED) else "low",
@@ -517,6 +548,8 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
                                     {**ev, "lowered_by": "only ntdll functions Chromium's sandbox intercepts, in a Chromium "
                                                          f"process: {why}"}))
         elif key.startswith("@"):
+            if why := _chromium_sandbox(proc, hs):              # the sandbox's stubs, but its destination is marked
+                ev["not_lowered"] = f"{marked[int(key[1:], 16)]} (Chromium: {why})"
             findings.append(Finding("inline-hook", "critical", f"{n} hooked into memory no file stands behind",
                                     f"{names} now jump to private memory at {key[1:]}: injected code runs before the real function",
                                     hs[0].addr, sum(h.size for h in hs), proc.read(hs[0].addr, 16), "T1055", ev))
@@ -607,10 +640,12 @@ def call_before(prefix: bytes) -> bool:
             or (p[-6] == 0xFF and 0x90 <= p[-5] <= 0x97))                   # call [reg+disp32]
 
 
-def check_stacks(proc: Process, jit: str) -> list[Finding]:
+def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None) -> list[Finding]:
     """Walk each thread's stack for return addresses into private memory. A sleeping implant can start its
     threads inside a real DLL and hide its code while it waits, but the way back into that code has to stay
-    on the stack. Read-only: the stack is read from the TEB's bounds, no thread is suspended."""
+    on the stack. Read-only: the stack is read from the TEB's bounds, no thread is suspended. `marked`:
+    allocations (base -> why) that a JIT engine in the process does not explain, so nothing there is lowered."""
+    marked = marked or {}
     if proc.wow64:
         return []                                       # shortcut: 32-bit stacks not walked, add if WOW64 matters
     hits: dict[int, dict] = {}
@@ -641,7 +676,7 @@ def check_stacks(proc: Process, jit: str) -> list[Finding]:
                 continue                                # a return address always follows a call, never starts a block
             if not (r.executable or r.alloc_protect & EXECUTABLE):
                 continue                                # a pointer to data, not a way back into code
-            if jit and not r.executable and v % 8 == 0:
+            if jit and not r.executable and v % 8 == 0 and r.alloc_base not in marked:
                 continue                                # .NET keeps data in RWX-reserved pages: aligned values are object pointers
             if r.executable:
                 if v not in called:
@@ -665,23 +700,27 @@ def check_stacks(proc: Process, jit: str) -> list[Finding]:
         r, tids, n = h["region"], h["tids"], len(h["tids"])
         who = f"thread{'s' if n > 1 else ''} {', '.join(map(str, tids[:8]))}"
         ev = {"threads": tids, "return_address": f"{h['ret']:#x}", "after_call": not h["masked"],
-              "protect": prot_name(r.protect), "alloc_protect": prot_name(r.alloc_protect),
-              **({"lowered_by": f"JIT engine: {jit}"} if jit else {})}
+              "protect": prot_name(r.protect), "alloc_protect": prot_name(r.alloc_protect)}
+        if jit and base in marked:
+            ev.update(jit_engine=f"JIT engine: {jit}", not_lowered=marked[base])
+        elif jit:
+            ev["lowered_by"] = f"JIT engine: {jit}"
+        lowered = "lowered_by" in ev
         if h["masked"]:
             findings.append(Finding(
-                "stack-return", by_name or ("low" if jit else "critical"), "Sleeping code hidden as non-executable memory",
+                "stack-return", "critical" if not lowered else by_name or "low", "Sleeping code hidden as non-executable memory",
                 f"{who} will return to {h['ret']:#x}, in private {prot_name(r.protect)} memory that was allocated "
                 f"{prot_name(r.alloc_protect)}: the code was made non-executable while it waits, the way sleep-masking "
                 f"implants (Ekko, Foliage, Cobalt Strike sleep mask) hide from memory scanners",
                 h["ret"], r.size, proc.read(r.base, 32), "T1055", ev))
         else:
             findings.append(Finding(
-                "stack-return", by_name or ("info" if jit else "critical"),
-                f"{n} thread{'s' if n > 1 else ''} running " + ("JIT-compiled code" if jit and not by_name
+                "stack-return", "critical" if not lowered else by_name or "info",
+                f"{n} thread{'s' if n > 1 else ''} running " + ("JIT-compiled code" if lowered and not by_name
                                                                  else "code no file stands behind"),
                 f"{who} will return to {h['ret']:#x}, right after a call instruction in private "
                 f"{prot_name(r.protect)} memory: " + ("expected, this process runs a JIT engine (JavaScript, .NET or Java)"
-                                                     if jit and not by_name else "injected code is on the call stack even though the "
+                                                     if lowered and not by_name else "injected code is on the call stack even though the "
                                                      "thread started inside a real module"),
                 h["ret"], r.size, proc.read(h["ret"] - 16, 32), "T1055", ev))
     return findings
@@ -691,12 +730,16 @@ def analyze(proc: Process, ctx: Context | None = None) -> list[Finding]:
     ctx = ctx or Context()
     jit = is_jit_host(proc)
     trampolines: dict[int, str] = {}
-    hooks = check_modules(proc, ctx, jit, trampolines)
+    marked = suspicious(proc)
+    hooks = check_modules(proc, ctx, jit, trampolines, marked)
     imports = check_imports(proc, ctx, trampolines)
     findings = check_hollowing(proc) + check_private_code(proc, jit, trampolines) + hooks + imports
     # a thread that started there, or a hook's trampoline that leads into a DLL, is reported once already
     reported = {f.address for f in findings if f.rule == "thread-start"} | {b for b, owner in trampolines.items() if owner}
-    for f in check_stacks(proc, jit):
+    # what a hook or an import slot passes through or lands in is not the JIT engine's either
+    held = {**{b: f"a hook leads through this allocation into {owner}" if owner else
+               "a hook or an import slot leads into this allocation" for b, owner in trampolines.items()}, **marked}
+    for f in check_stacks(proc, jit, held):
         r = proc.region_at(f.address)
         if f.severity == "info" or r is None or r.alloc_base not in reported or "non-executable" in f.title:
             findings.append(f)

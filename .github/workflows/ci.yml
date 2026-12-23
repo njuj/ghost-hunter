@@ -7,9 +7,11 @@ on:
 permissions:
   contents: read
 
-# a newer push to the same pull request cancels the run it replaces; pushes to branches always finish
+# pull requests share one group per PR: a newer push cancels the older run, queued or running. Every other run
+# (push, workflow_dispatch) gets a group of its own (run_id): a group holds one running and one pending run,
+# and GitHub cancels the pending one when a newer run arrives, so a shared group could drop a push run
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

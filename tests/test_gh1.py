@@ -105,7 +105,7 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
         found = scan("powershell", [(A1, RX, RX, code(0x105)), (A2, RX, RX, code(0x205))],
                      threads=[(7, A1 + 0x10)], stack=[A2 + 0x205, A1 + 0x105])
         self.assertEqual(rules(on(found, A1)), [("thread-start", "critical")])     # phase 4: high + stack-return info
-        self.assertEqual(sorted(rules(on(found, A2))), [("stack-return", "info"), ("unbacked-exec", "info")])
+        self.assertEqual(sorted(rules(on(found, A2))), [("stack-return", "medium"), ("unbacked-exec", "medium")])  # H1 floor
 
     def test_a_return_into_a_stub_pe_or_hook_destination_is_not_lowered(self):
         pe = bytearray(make_pe(b"\xc3").ljust(0x3000, b"\x90"))
@@ -208,16 +208,31 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
         exe = r"C:\Users\v\AppData\Local\App\app.exe"
         coreclr = r"C:\Program Files\dotnet\shared\Microsoft.NETCore.App\8.0.11\coreclr.dll"
         self.addCleanup(HOSTS.pop, "apphost", None)
-        for dll, cor, level in (("app.dll", {}, "info"), ("evil.dll", {}, "medium"), ("app.dll", {"size": 1}, "medium"),
-                                ("app.dll", {"rva": 0}, "medium"), ("app.dll", {"cb": 0}, "medium"),
-                                ("app.dll", {"major": 1}, "medium")):
+        for dll, cor, trusted in (("app.dll", {}, True), ("evil.dll", {}, False), ("app.dll", {"size": 1}, False),
+                                  ("app.dll", {"rva": 0}, False), ("app.dll", {"cb": 0}, False),
+                                  ("app.dll", {"major": 1}, False)):
             with self.subTest(dll=dll, cor=cor):
                 HOSTS["apphost"] = ("app.exe", exe, [coreclr, exe[:-7] + dll])
                 found = scan("apphost", [(A2, RX, RX, code(0x205))], stack=[A2 + 0x205], cor20=(1, cor))
                 ret, = [f for f in found if f.rule == "stack-return"]
-                self.assertEqual(ret.severity, level)
-                if level == "info":
+                self.assertEqual((ret.severity, "uncertain" in ret.evidence), ("medium", trusted))
+                if trusted:
                     self.assertIn("app.dll has a CLR header (COR20 at RVA 0x400", ret.evidence["lowered_by"])
+
+    def test_an_installed_program_with_a_runtime_dll_lowers_nothing_below_medium(self):
+        # q5-qa H1 (trust_gate rows): any installed program a runtime DLL is loaded into (rundll32, an injector's
+        # LoadLibrary in notepad, cmd with a GAC CLR DLL) had unmarked private code lowered to info
+        clrjit = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"
+        gac = r"C:\Windows\Microsoft.NET\assembly\GAC_MSIL\System\v4.0_4.0.0.0__b77a5c561934e089\System.dll"
+        self.addCleanup(HOSTS.pop, "h1", None)
+        for exe, mods in ((r"C:\Windows\System32\rundll32.exe", [clrjit]), (r"C:\Windows\System32\notepad.exe", [clrjit]),
+                          (r"C:\Windows\System32\cmd.exe", [gac, clrjit])):
+            with self.subTest(exe=exe):
+                HOSTS["h1"] = (exe.rsplit("\\", 1)[1], exe, mods)
+                found = scan("h1", [(A2, RX, RX, code(0x205))], stack=[A2 + 0x205])
+                self.assertEqual(sorted(rules(found)), [("stack-return", "medium"), ("unbacked-exec", "medium")])
+                for f in found:
+                    self.assertIn("memory shape not verified", f.evidence["uncertain"])
 
     def test_controls_the_same_cases_without_a_jit_and_the_sandbox_case_alone(self):
         found = scan("native", [(A1, RX, RX, code())], threads=[(7, A1 + 0x10)])

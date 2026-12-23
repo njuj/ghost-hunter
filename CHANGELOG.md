@@ -42,6 +42,11 @@
   gh1_broker_nonjit). It applies in a JIT host only now; elsewhere that return is `critical` again.
 - The PE32 rule of the change above applies only to images whose COR20 header (in memory, cb 0x48) is flagged
   IL-only, which is what was measured; a native PE32 is compared relocated as before.
+- q5-qa H1 (from phase 4): trust by install location or by a runtime DLL lowered unmarked private executable
+  memory to `info`/`low` in any installed program a runtime DLL was loaded into (rundll32.exe, or notepad.exe after
+  an injector's LoadLibrary of clrjit.dll). Such memory now stays at least `medium` (stack-return and
+  unbacked-exec), with `uncertain: runtime-trusted process; memory shape not verified` in the evidence. A raise:
+  real JIT memory in PowerShell, .NET and Chromium is `medium` too until the memory's shape is verified.
 - A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
   `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
   or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program

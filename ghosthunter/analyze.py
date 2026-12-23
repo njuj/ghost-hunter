@@ -109,6 +109,8 @@ _JIT_HOME = re.compile(r"windows\\(system32|syswow64)\\(windowspowershell\\v1\.0
                        r"|windows\\microsoft\.net\\framework(64)?\\v[0-9.]+\\[^\\]+|program files( \(x86\))?\\.+")
 _NTDLL = re.compile(r"([a-z]):\\windows\\(system32|syswow64)\\ntdll\.dll")
 UNVERIFIED = "JIT host by name only; location not verified"
+RUNTIME_FLOOR = ("runtime-trusted process; memory shape not verified: an injector can make an installed program load "
+                 "a runtime DLL, so this is not lowered below medium")
 
 
 def _normal(path: str | None) -> str:
@@ -410,7 +412,9 @@ def check_private_code(proc: Process, jit: str, trampolines: dict[int, str] | No
         mapped = [r for r in rest if r.type == MEM_MAPPED]
         total = sum(r.size for r in rest)
         trusted = jit and not jit.endswith(UNVERIFIED)          # a JIT name at no install location lowers nothing here
-        sev = "info" if trusted else "medium" if (rwx or mapped) else "low"
+        # q5-qa H1: an injector can make any installed program load a runtime DLL, so trust is not lowered below
+        # medium until the memory's shape is verified (shortcut: floor for all of it, until the runtime-shape unit)
+        sev = "medium" if trusted or rwx or mapped else "low"
         what = f"{len(rest)} region{'s' if len(rest) > 1 else ''} ({total:,} bytes)"
         if rwx:
             what += f", {len(rwx)} of them writable and executable"
@@ -420,7 +424,8 @@ def check_private_code(proc: Process, jit: str, trampolines: dict[int, str] | No
                                                if trusted else "Normal for JIT engines; in other programs it is where injected code lives."),
                                 first.base, total, proc.read(first.base, 32),
                                 evidence={"regions": len(rest), "writable": len(rwx), "mapped": len(mapped),
-                                          **({"lowered_by" if trusted else "jit_engine": f"JIT engine: {jit}"} if jit else {})}))
+                                          **({"lowered_by" if trusted else "jit_engine": f"JIT engine: {jit}"} if jit else {}),
+                                          **({"uncertain": RUNTIME_FLOOR} if trusted else {})}))
     return findings
 
 
@@ -762,7 +767,9 @@ def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None,
         proc.limits.append(f"{unchecked:,} stack values into executable memory not checked for a call: "
                            f"{MAX_CALL_READS:,} already were")
     findings = []
-    by_name = "medium" if jit.endswith(UNVERIFIED) else ""      # a JIT name at no install location: neither ignored nor trusted
+    # a JIT name at no install location: neither ignored nor trusted; a trusted one no lower either (q5-qa H1: an
+    # injected runtime DLL makes any installed program trusted), until the memory's shape is verified
+    by_name = "medium"
     for base, h in sorted(hits.items()):
         r, tids, n = h["region"], h["tids"], len(h["tids"])
         who = f"thread{'s' if n > 1 else ''} {', '.join(map(str, tids[:8]))}"
@@ -779,6 +786,8 @@ def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None,
         elif jit:
             ev["lowered_by"] = f"JIT engine: {jit}"
         lowered = "lowered_by" in ev
+        if lowered and not level and not jit.endswith(UNVERIFIED):
+            ev["uncertain"] = RUNTIME_FLOOR
         if h["masked"]:
             findings.append(Finding(
                 "stack-return", "critical" if not lowered else level or by_name or "low", "Sleeping code hidden as non-executable memory",

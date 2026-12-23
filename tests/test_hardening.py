@@ -35,6 +35,15 @@ TARGET = Path(__file__).resolve().parent / "target.py"
 
 
 
+
+def trust(found):
+    """How a JIT host's lowering came out: the severity, or for medium 'trusted' (a runtime-trusted process, floored
+    at medium until the memory's shape is verified: q5-qa H1) or 'by name' (UNVERIFIED)."""
+    f, = found
+    if f.severity != "medium":
+        return f.severity
+    return "trusted" if "uncertain" in f.evidence else "by name"
+
 def clr_header(mem, base: int, rva: int = 0x3800, size: int = 0x48, cb: int = 0x48, major: int = 2):
     """Data directory 14 of the image mapped at `base`, and an IMAGE_COR20_HEADER at `rva` (cb, runtime version)."""
     mem.write(base + DIRS + 14 * 8, struct.pack("<II", rva, size))
@@ -249,7 +258,7 @@ class JitHosts(unittest.TestCase):
 
     def test_a_return_address_in_a_jit_host_is_low_and_says_why(self):
         found = self.masked(HEAP + 0x17, "dotnet.exe")
-        self.assertEqual(rules(found), [("stack-return", "low")])
+        self.assertEqual(trust(found), "trusted")                    # low before q5-qa H1
         self.assertIn("JIT engine", found[0].evidence["lowered_by"])
 
     def test_a_jit_name_lowers_fully_only_at_its_install_location_on_the_system_drive(self):
@@ -258,43 +267,43 @@ class JitHosts(unittest.TestCase):
         # hid injected code. Now: at its install location on ntdll.dll's drive, as before; a name elsewhere, medium
         user = r"C:\Users\v\AppData\Local\Programs\Microsoft VS Code\Code.exe"
         rows = [("app.exe", r"C:\app\app.exe", (SYS,), "critical"),                       # no JIT: unchanged
-                ("dotnet.exe", DOTNET, (SYS,), "low"),
-                ("node.exe", r"C:\Program Files\nodejs\node.exe", (SYS,), "low"),
-                ("node.exe", r"\\?\C:\Program Files\nodejs\node.exe", (SYS,), "low"),
-                ("powershell.exe", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "low"),
-                ("powershell.exe", r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "low"),
-                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT), "medium"),                     # q5 INFO-1: see below
-                ("code.exe", user, (SYS,), "medium"),                                        # a per-user install
-                ("node.exe", r"C:\Users\v\Downloads\node.exe", (SYS,), "medium"),
-                ("powershell.exe", r"C:\Users\Public\powershell.exe", (SYS,), "medium"),
-                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Users\v\AppData\Local\Temp\clr.dll"), "medium"),
-                ("node.exe", r"D:\Program Files\nodejs\node.exe", (SYS,), "medium"),          # not the system drive
-                ("node.exe", r"C:\Program Files\nodejs\node.exe", (), "medium"),              # no ntdll.dll
-                ("node.exe", r"C:\Program Files\nodejs\node.exe", (r"D:\Windows\System32\ntdll.dll",), "medium"),
-                ("node.exe", r"C:\Program Files\..\Users\v\node.exe", (SYS,), "medium"),
-                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT, CLRJIT), "medium"),                # the path held twice
+                ("dotnet.exe", DOTNET, (SYS,), "trusted"),
+                ("node.exe", r"C:\Program Files\nodejs\node.exe", (SYS,), "trusted"),
+                ("node.exe", r"\\?\C:\Program Files\nodejs\node.exe", (SYS,), "trusted"),
+                ("powershell.exe", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "trusted"),
+                ("powershell.exe", r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "trusted"),
+                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT), "by name"),                     # q5 INFO-1: see below
+                ("code.exe", user, (SYS,), "by name"),                                        # a per-user install
+                ("node.exe", r"C:\Users\v\Downloads\node.exe", (SYS,), "by name"),
+                ("powershell.exe", r"C:\Users\Public\powershell.exe", (SYS,), "by name"),
+                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Users\v\AppData\Local\Temp\clr.dll"), "by name"),
+                ("node.exe", r"D:\Program Files\nodejs\node.exe", (SYS,), "by name"),          # not the system drive
+                ("node.exe", r"C:\Program Files\nodejs\node.exe", (), "by name"),              # no ntdll.dll
+                ("node.exe", r"C:\Program Files\nodejs\node.exe", (r"D:\Windows\System32\ntdll.dll",), "by name"),
+                ("node.exe", r"C:\Program Files\..\Users\v\node.exe", (SYS,), "by name"),
+                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT, CLRJIT), "by name"),                # the path held twice
                 ("app.exe", r"C:\app\app.exe", (SYS, r"D:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"),
-                 "medium"),
-                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Windows\Temp\clrjit.dll"), "medium"),
-                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Windows\System32\Tasks\x\clrjit.dll"), "medium")]
+                 "by name"),
+                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Windows\Temp\clrjit.dll"), "by name"),
+                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Windows\System32\Tasks\x\clrjit.dll"), "by name")]
         for name, path, modules, severity in rows:
             with self.subTest(name=name, path=path, modules=modules):
                 found = self.masked(HEAP + 0x17, name, path, modules)
-                self.assertEqual(rules(found), [("stack-return", severity)])
+                self.assertEqual(trust(found), severity)
         # q5-qa INFO-1 (phase 5): a genuine runtime DLL loaded by a program in a user folder lent it full trust; now
         # only a program that is itself a .NET assembly (or at an install location) gets it
-        for path, clr, severity in ((r"C:\Users\v\Downloads\evil.exe", False, "medium"),
-                                    (r"C:\Users\v\Downloads\evil.exe", True, "low"),
-                                    (r"C:\Program Files\Some App\app.exe", False, "low"),
+        for path, clr, severity in ((r"C:\Users\v\Downloads\evil.exe", False, "by name"),
+                                    (r"C:\Users\v\Downloads\evil.exe", True, "trusted"),
+                                    (r"C:\Program Files\Some App\app.exe", False, "trusted"),
                                     # q5-qa review of 04 (M2): a data directory 14 that is not a COR20 header
-                                    (r"C:\Users\v\Downloads\evil.exe", {"size": 1}, "medium"),
-                                    (r"C:\Users\v\Downloads\evil.exe", {"rva": 0}, "medium")):
+                                    (r"C:\Users\v\Downloads\evil.exe", {"size": 1}, "by name"),
+                                    (r"C:\Users\v\Downloads\evil.exe", {"rva": 0}, "by name")):
             with self.subTest(path=path, clr=clr):
                 found = self.masked(HEAP + 0x17, "app.exe", path, (SYS, CLRJIT), clr)
-                self.assertEqual(rules(found), [("stack-return", severity)])
-                if severity == "medium":
+                self.assertEqual(trust(found), severity)
+                if severity == "by name":
                     self.assertIn("is not at an install location and has no CLR header", found[0].evidence["lowered_by"])
-                if severity == "medium":
+                if severity == "by name":
                     self.assertIn("JIT host by name only; location not verified", found[0].evidence["lowered_by"])
                     self.assertNotIn("JIT-compiled", found[0].title)
 
@@ -316,7 +325,7 @@ class JitHosts(unittest.TestCase):
         app = r"C:\Program Files\Some App\app.exe"                       # cannot be written here: the lookup is mocked
         with mock.patch("ghosthunter.analyze.os.path.exists", lambda p: p.lower() == r"c:\program files\some app\icudtl.dat"):
             found = self.masked(HEAP + 0x17, "app.exe", app)
-        self.assertEqual(rules(found), [("stack-return", "low")])
+        self.assertEqual(trust(found), "trusted")
         self.assertIn("icudtl.dat is next to the program", found[0].evidence["lowered_by"])
 
 
@@ -343,7 +352,8 @@ class Evidence(unittest.TestCase):
         from test_analyze import DLL_PE
         by_name = analyze(*make_process(mem, extra=rwx + [ntdll], name="node.exe", path=node,
                                         files={node.lower(): EXE_PE, DLL.lower(): DLL_PE, SYS.lower(): DLL_PE})[::2])
-        self.assertEqual(rules(by_name), [("unbacked-exec", "info")])
+        self.assertEqual(rules(by_name), [("unbacked-exec", "medium")])                   # info before q5-qa H1
+        self.assertIn("memory shape not verified", by_name[0].evidence["uncertain"])
         self.assertIn(f"the process is {node} (nothing else", by_name[0].evidence["lowered_by"])
         clr = CLRJIT
         engine = Region(0x7FFB00000000, 0x1000, 0x7FFB00000000, 0x80, 0x02, MEM_IMAGE, clr)

@@ -270,7 +270,9 @@ class Other(unittest.TestCase):
         node, ntdll = r"C:\Program Files\nodejs\node.exe", Region(NTDLL_BASE, 0x1000, NTDLL_BASE, 0x80, 0x02, MEM_IMAGE, NTDLL)
         jit = make_process(mem, extra=rwx + [ntdll], name="node.exe", path=node,
                            files={node.lower(): EXE_PE, DLL.lower(): DLL_PE, NTDLL.lower(): DLL_PE})
-        self.assertEqual(rules(analyze(jit[0], jit[2])), [("unbacked-exec", "info")])
+        found = analyze(jit[0], jit[2])
+        self.assertEqual(rules(found), [("unbacked-exec", "medium")])           # info before q5-qa H1
+        self.assertIn("memory shape not verified", found[0].evidence["uncertain"])
         jit = make_process(mem, extra=rwx + [ntdll], name="node.exe", files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE,
                                                                                 NTDLL.lower(): DLL_PE})
         found = analyze(jit[0], jit[2])

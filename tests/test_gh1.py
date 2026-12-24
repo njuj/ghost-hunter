@@ -248,15 +248,16 @@ class MarkedAllocationsAreNeverLowered(unittest.TestCase):
 
     def test_a_runtimes_own_patch_is_info_only_inside_the_module_at_its_install_location(self):
         # q5-qa F3 (gh1_selfpatch_hook): a jump into private memory written into clr.dll, or int3 in a clr.dll in
-        # Temp, was "patched its own code" (info) by name alone
+        # Temp, was "patched its own code" (info) by name alone. F3b: int3, or a jump inside the module, in the
+        # genuine clr.dll stayed info (its own changes: tests/test_runtime_patch.py)
         from ghosthunter.model import Process as P, Region as Rg
         from test_analyze import DLL_CODE, EXE as X, EXE_BASE as XB, EXE_PE as XPE
         MB = 0x7FFB00000000
         fw, temp = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clr.dll", r"C:\Users\v\AppData\Local\Temp\clr.dll"
         jmp_out = b"\xff\x25\x00\x00\x00\x00" + (A1 + 0x10).to_bytes(8, "little")
         jmp_in = b"\xff\x25\x00\x00\x00\x00" + (MB + 0x1020).to_bytes(8, "little")
-        for path, patch, want in ((fw, jmp_out, ("inline-hook", "critical")), (fw, b"\xcc" * 4, ("modified-code", "info")),
-                                  (fw, jmp_in, ("modified-code", "info")), (temp, b"\xcc" * 4, ("inline-hook", "high")),
+        for path, patch, want in ((fw, jmp_out, ("inline-hook", "critical")), (fw, b"\xcc" * 4, ("inline-hook", "high")),
+                                  (fw, jmp_in, ("inline-hook", "high")), (temp, b"\xcc" * 4, ("inline-hook", "high")),
                                   (temp, jmp_out, ("inline-hook", "critical"))):
             with self.subTest(path=path, patch=patch[:2]):
                 mem = Memory()

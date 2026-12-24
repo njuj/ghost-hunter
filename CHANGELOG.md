@@ -1,8 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.3.2
 
 ### Security
+- F1b: in a process known as a JIT host by name only (a renamed program next to a copy of clrjit.dll, or one in a user
+  folder that loads the genuine clrjit.dll), a sleep-masked return address that is 8-byte aligned gave no finding: it
+  was taken for a pointer to a JIT object and skipped. It is a `stack-return` at the by-name level (`medium`) now,
+  with `aligned` in the evidence saying that it may be such a pointer. When a stack holds an unaligned value into the
+  same memory too, that one is reported.
+- F3b: int3, an early `ret`, `xor eax, eax; ret` or `mov eax, imm; ret` written into the genuine clr.dll or coreclr.dll
+  was `info` ("patched its own code"), at an exported function too. Only changes whose bytes show that the runtime
+  made them are `info` now: a GC write barrier from the DLL's own file copied over JIT_WriteBarrier (x86: into filler,
+  per register), the thread-slot number in `mov reg, gs:[slot]`, the thread and domain getters, and one x86 data word.
+  They were read from clr.dll 4.8 (x64, x86) and coreclr.dll 8 and 10 in 48 runs (workstation and server GC, concurrent
+  or not, 10 MB to 1.5 GB heaps, x86 0.9 GB, W^X on and off): nothing else changed. Any other change there is `high`, or
+  `critical` as stomping; a jump elsewhere in the same DLL, also by way of private memory, is not lowered as "hooked by
+  clr.dll", and bytes that read as a data pointer are not skipped.
+  A barrier is accepted only complete, or as a copy cut where the file's own bytes resume, compared up to its own end;
+  the rest of a longer one may follow the last byte.
+- mscorwks.dll (.NET 2.0 to 3.5), jvm.dll, mono, msys-2.0.dll and cygwin1.dll also patch themselves, in ways not (or
+  not all) measured. A change in one at its install location was `info`; it is `medium` now with `uncertain`, `high` at an
+  exported function, `critical` when kilobytes changed. Every .NET 2.0 to 3.5 process shows that `medium`.
 - GH-1: a genuine JIT engine or Chromium process lowered findings in memory that something else marks as injected.
   A thread start in private memory was `high` instead of `critical` in any JIT host; a stack return into an
   allocation that a thread started in, that starts with a known stub, that holds a PE image, or that a hook or an

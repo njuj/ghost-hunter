@@ -206,7 +206,8 @@ class Hooks(unittest.TestCase):
                         lambda p: p.lower() in (r"c:\program files\some app\snapshot_blob.bin",
                                                 r"c:\program files\some app\icudtl.dat")):
             found = self._sandboxed("NtOpenFile", chromium=False, exe=exe)
-        self.assertEqual(rules(found), [("inline-hook", "low")])
+        # elsewhere (CI on Linux, macOS) a Windows path is not a local path: its folder is not looked at, nothing lowers
+        self.assertEqual(rules(found), [("inline-hook", "low" if os.name == "nt" else "critical")])
 
     def test_same_hook_outside_chromium_or_on_other_function_stays_critical(self):
         self.assertEqual(rules(self._sandboxed("NtOpenFile", chromium=False)), [("inline-hook", "critical")])

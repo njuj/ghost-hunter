@@ -41,7 +41,7 @@ class PE:
     dirs: list[tuple[int, int]]                          # (rva, size) per data directory
     _exports: dict[int, str] | None = None
 
-    # ── layout ──────────────────────────────────────────────────────────────
+    # layout
     def section_at(self, rva: int) -> Section | None:
         for s in self.sections:
             if s.rva <= rva < s.rva + max(s.vsize, s.raw_size):

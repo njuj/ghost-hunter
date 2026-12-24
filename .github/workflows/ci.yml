@@ -4,17 +4,30 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
+# pull requests share one group per PR: a newer push cancels the older run, queued or running. Every other run
+# (push, workflow_dispatch) gets a group of its own (run_id): a group holds one running and one pending run,
+# and GitHub cancels the pending one when a newer run arrives, so a shared group could drop a push run
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   windows:
     # the live tests plant harmless injection-shaped artefacts in a child process and scan it
     runs-on: windows-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        python: ["3.10", "3.13"]
+        python: ["3.10", "3.13", "3.15"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: ${{ matrix.python }}
       - name: unit and live tests
@@ -31,13 +44,16 @@ jobs:
   analysis:
     # the analysis itself is pure Python over snapshots: it must run anywhere
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5.6.0
         with:
           python-version: "3.13"
       - run: python -m unittest discover -s tests -v

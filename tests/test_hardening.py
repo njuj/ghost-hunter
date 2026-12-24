@@ -5,8 +5,10 @@ carries and how the CLI reports what it could not examine.
 
 Synthetic snapshots run on any OS. Live tests on Windows only read the test's own child processes."""
 
+import hashlib
 import json
 import os
+import random
 import struct
 import subprocess
 import sys
@@ -31,6 +33,22 @@ from test_analyze import (DLL, DLL_BASE, EXE, EXE_BASE, EXE_PE, HEAP, RW, RWX, R
 DIRS, SECTIONS = 0x80 + 24 + 112, 0x80 + 24 + 240          # data directories and section table in pebuild's layout
 TARGET = Path(__file__).resolve().parent / "target.py"
 
+
+
+
+def trust(found):
+    """How a JIT host's lowering came out: the severity, or for medium 'trusted' (a runtime-trusted process, floored
+    at medium until the memory's shape is verified: q5-qa H1) or 'by name' (UNVERIFIED)."""
+    f, = found
+    if f.severity != "medium":
+        return f.severity
+    return "trusted" if "uncertain" in f.evidence else "by name"
+
+def clr_header(mem, base: int, rva: int = 0x3800, size: int = 0x48, cb: int = 0x48, major: int = 2):
+    """Data directory 14 of the image mapped at `base`, and an IMAGE_COR20_HEADER at `rva` (cb, runtime version)."""
+    mem.write(base + DIRS + 14 * 8, struct.pack("<II", rva, size))
+    if rva:                                          # rva 0: the directory points at the image's own headers
+        mem.put(base + rva, struct.pack("<IHH", cb, major, 5).ljust(0x48, b"\0"))
 
 class CountingMemory(Memory):
     def __init__(self):
@@ -71,6 +89,25 @@ def peak_mb(fn) -> float:
 
 
 class ForgedFileOnDisk(unittest.TestCase):
+    def test_damaged_dll_files_fail_only_as_the_caller_expects(self):
+        # Context._parse turns PEError and struct.error into "no file"; anything else would end a process's scan
+        good = make_pe(b"\x90" * 64 + b"\xc3", relocs=[0x1008, 0x1010], exports={"Run": 0x1000, "Go": 0x1010})
+        rnd = random.Random(21)
+        for _ in range(1500):
+            data = bytearray(good[:rnd.randrange(len(good))] if rnd.random() < .2 else good)
+            for _ in range(rnd.randrange(1, 20)):
+                if data:
+                    where = rnd.randrange(min(len(data), 0x400)) if rnd.random() < .6 else rnd.randrange(len(data))
+                    data[where] = rnd.randrange(256)
+            try:
+                p = pelib.parse(bytes(data))
+                p.exports(), p.iat_ranges(), list(p.relocations())
+                for s in p.sections[:4]:
+                    size = min(s.vsize or s.raw_size, 0x20000)
+                    self.assertEqual(len(p.section_image(s, 0x7FF600000000, size)), size)
+            except (pelib.PEError, struct.error):
+                pass
+
     def test_forged_relocation_size_reads_no_more_than_the_file(self):
         dll = forged(make_pe(b"\x90" * 0x1000, relocs=[0x1010]), DIRS + 5 * 8 + 4, "<I", 64 << 20)
         self.assertLess(peak_mb(lambda: list(pelib.parse(dll).relocations())), 4)
@@ -100,9 +137,9 @@ class ForgedFileOnDisk(unittest.TestCase):
         proc, mem, ctx = process_with(make_pe(b"\x90" * code, exports={f"F{i}": 0x1000 + i for i in range(60000)}))
         for k in range(0, code, 9):
             mem.write(DLL_BASE + 0x1000 + k, b"\xcc")
-        started = time.perf_counter()
+        started = time.process_time()
         analyze(proc, ctx)
-        self.assertLess(time.perf_counter() - started, 5)        # was every export scanned per change: 21 s
+        self.assertLess(time.process_time() - started, 5)        # CPU seconds; was every export scanned per change: 21 s
 
     def test_only_headers_are_kept_for_files_whose_code_is_unchanged(self):
         with tempfile.TemporaryDirectory() as d:
@@ -187,28 +224,116 @@ class SecurityProductHooks(unittest.TestCase):
         self.assertEqual(rules(analyze(proc, ctx)), [("inline-hook", "low")])
 
 
+SYS = r"C:\Windows\System32\ntdll.dll"
+DOTNET = r"C:\Program Files\dotnet\dotnet.exe"
+CLRJIT = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"
+
+
 class JitHosts(unittest.TestCase):
-    def masked(self, value: int, name: str):
+    def masked(self, value: int, name: str, path: str = DOTNET, modules=(SYS,), clr: bool = False):
         """A thread whose stack holds `value`, pointing into memory allocated RWX and now RW (.NET's heaps look
-        like this, and so does a sleep-masked implant)."""
+        like this, and so does a sleep-masked implant). `modules`: image paths mapped too (ntdll.dll's gives the
+        system drive)."""
         mem = Memory()
         mem.put(0x30000000, struct.pack("<QQQ", 0, 0x31002000, 0x31000000))
         mem.put(0x31000000, struct.pack("<Q", value).ljust(0x2000, b"\0"))
         mem.put(HEAP, b"\0" * 0x1000)
-        proc, _, ctx = make_process(mem, extra=[Region(HEAP, 0x1000, HEAP, RWX, RW, MEM_PRIVATE)],
-                                    threads=[Thread(5, DLL_BASE + 0x1000, 0x30000000)], name=name)
-        return [f for f in analyze(proc, ctx) if f.rule == "stack-return"]
+        images = [Region(0x7FFB00000000 + i * 0x10000, 0x1000, 0x7FFB00000000 + i * 0x10000, 0x80, 0x02, MEM_IMAGE, m)
+                  for i, m in enumerate(modules)]
+        proc, _, _ = make_process(mem, extra=[Region(HEAP, 0x1000, HEAP, RWX, RW, MEM_PRIVATE)] + images,
+                                  threads=[Thread(5, DLL_BASE + 0x1000, 0x30000000)], name=name, path=path)
+        if clr:                                      # the program is a .NET assembly
+            clr_header(mem, EXE_BASE, **(clr if isinstance(clr, dict) else {}))
+        from test_analyze import DLL_PE
+        known = {path.lower(): EXE_PE, DLL.lower(): DLL_PE}
+
+        def read(p):
+            if p.lower() in known:
+                return known[p.lower()]
+            raise FileNotFoundError(p)
+        return [f for f in analyze(proc, Context(read_file=read)) if f.rule == "stack-return"]
 
     def test_aligned_pointers_into_a_jit_heap_are_not_sleeping_code(self):
-        self.assertEqual(self.masked(HEAP + 0x40, "dotnet.exe"), [])
+        # q5-qa F1 (review of 08): in a runtime-trusted host the aligned skip hid a masked return entirely; it is
+        # medium with `uncertain` now. A host known by name only keeps the phase-4 skip (its level is medium anyway)
+        found = self.masked(HEAP + 0x40, "dotnet.exe")
+        self.assertEqual(trust(found), "trusted")
+        self.assertEqual(self.masked(HEAP + 0x40, "dotnet.exe", r"C:\Users\v\Downloads\dotnet.exe"), [])
 
     def test_a_return_address_in_a_jit_host_is_low_and_says_why(self):
         found = self.masked(HEAP + 0x17, "dotnet.exe")
-        self.assertEqual(rules(found), [("stack-return", "low")])
+        self.assertEqual(trust(found), "trusted")                    # low before q5-qa H1
         self.assertIn("JIT engine", found[0].evidence["lowered_by"])
+
+    def test_a_jit_name_lowers_fully_only_at_its_install_location_on_the_system_drive(self):
+        # e5-qa (phase 4, GH-1): the process name or a JIT DLL's base name alone lowered a stack return into
+        # private memory from critical to low (masked) or info, so node.exe in Downloads or a clr.dll in %TEMP%
+        # hid injected code. Now: at its install location on ntdll.dll's drive, as before; a name elsewhere, medium
+        user = r"C:\Users\v\AppData\Local\Programs\Microsoft VS Code\Code.exe"
+        rows = [("app.exe", r"C:\app\app.exe", (SYS,), "critical"),                       # no JIT: unchanged
+                ("dotnet.exe", DOTNET, (SYS,), "trusted"),
+                ("node.exe", r"C:\Program Files\nodejs\node.exe", (SYS,), "trusted"),
+                ("node.exe", r"\\?\C:\Program Files\nodejs\node.exe", (SYS,), "trusted"),
+                ("powershell.exe", r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "trusted"),
+                ("powershell.exe", r"C:\Windows\SysWOW64\WindowsPowerShell\v1.0\powershell.exe", (SYS,), "trusted"),
+                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT), "by name"),                     # q5 INFO-1: see below
+                ("code.exe", user, (SYS,), "by name"),                                        # a per-user install
+                ("node.exe", r"C:\Users\v\Downloads\node.exe", (SYS,), "by name"),
+                ("powershell.exe", r"C:\Users\Public\powershell.exe", (SYS,), "by name"),
+                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Users\v\AppData\Local\Temp\clr.dll"), "by name"),
+                ("node.exe", r"D:\Program Files\nodejs\node.exe", (SYS,), "by name"),          # not the system drive
+                ("node.exe", r"C:\Program Files\nodejs\node.exe", (), "by name"),              # no ntdll.dll
+                ("node.exe", r"C:\Program Files\nodejs\node.exe", (r"D:\Windows\System32\ntdll.dll",), "by name"),
+                ("node.exe", r"C:\Program Files\..\Users\v\node.exe", (SYS,), "by name"),
+                ("app.exe", r"C:\app\app.exe", (SYS, CLRJIT, CLRJIT), "by name"),                # the path held twice
+                ("app.exe", r"C:\app\app.exe", (SYS, r"D:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"),
+                 "by name"),
+                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Windows\Temp\clrjit.dll"), "by name"),
+                ("app.exe", r"C:\app\app.exe", (SYS, r"C:\Windows\System32\Tasks\x\clrjit.dll"), "by name")]
+        for name, path, modules, severity in rows:
+            with self.subTest(name=name, path=path, modules=modules):
+                found = self.masked(HEAP + 0x17, name, path, modules)
+                self.assertEqual(trust(found), severity)
+        # q5-qa INFO-1 (phase 5): a genuine runtime DLL loaded by a program in a user folder lent it full trust; now
+        # only a program that is itself a .NET assembly (or at an install location) gets it
+        for path, clr, severity in ((r"C:\Users\v\Downloads\evil.exe", False, "by name"),
+                                    (r"C:\Users\v\Downloads\evil.exe", True, "trusted"),
+                                    (r"C:\Program Files\Some App\app.exe", False, "trusted"),
+                                    # q5-qa review of 04 (M2): a data directory 14 that is not a COR20 header
+                                    (r"C:\Users\v\Downloads\evil.exe", {"size": 1}, "by name"),
+                                    (r"C:\Users\v\Downloads\evil.exe", {"rva": 0}, "by name")):
+            with self.subTest(path=path, clr=clr):
+                found = self.masked(HEAP + 0x17, "app.exe", path, (SYS, CLRJIT), clr)
+                self.assertEqual(trust(found), severity)
+                if severity == "by name":
+                    self.assertIn("is not at an install location and has no CLR header", found[0].evidence["lowered_by"])
+                if severity == "by name":
+                    self.assertIn("JIT host by name only; location not verified", found[0].evidence["lowered_by"])
+                    self.assertNotIn("JIT-compiled", found[0].title)
 
     def test_outside_a_jit_host_any_value_is_critical(self):
         self.assertEqual(rules(self.masked(HEAP + 0x40, "app.exe")), [("stack-return", "critical")])
+
+
+    def test_v8_files_next_to_a_program_lower_fully_only_at_an_install_location(self):
+        # e4-field's review of unit 03 (M1): a V8 file, even empty, put next to any program in a user folder gave
+        # full JIT trust. Now the program's own path must pass the same install-location check as a JIT name
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "snapshot_blob.bin").write_bytes(b"")              # synthetic, empty
+            found = self.masked(HEAP + 0x17, "app.exe", os.path.join(tmp, "app.exe"))
+            self.assertEqual(rules(found), [("stack-return", "medium")])
+            reason = found[0].evidence["lowered_by"]
+            self.assertIn("V8 files next to the program (snapshot_blob.bin", reason)
+            self.assertTrue(reason.endswith("JIT host by name only; location not verified"))
+        app = r"C:\Program Files\Some App\app.exe"                       # cannot be written here: the lookup is mocked
+        with mock.patch("ghosthunter.analyze.os.path.exists", lambda p: p.lower() == r"c:\program files\some app\icudtl.dat"):
+            found = self.masked(HEAP + 0x17, "app.exe", app)
+        if os.name != "nt":            # CI on Linux, macOS: a Windows path is not a local path there, nothing lowers
+            self.assertEqual(trust(found), "critical")
+            return
+        self.assertEqual(trust(found), "trusted")
+        self.assertIn("icudtl.dat is next to the program", found[0].evidence["lowered_by"])
 
 
 class Evidence(unittest.TestCase):
@@ -229,14 +354,20 @@ class Evidence(unittest.TestCase):
         mem = Memory()
         mem.put(HEAP, b"\x90" * 0x1000)
         rwx = [Region(HEAP, 0x1000, HEAP, RWX, RWX, MEM_PRIVATE)]
-        by_name = analyze(*make_process(mem, extra=rwx, name="node.exe")[::2])
-        self.assertEqual(rules(by_name), [("unbacked-exec", "info")])
-        self.assertIn("named node.exe (nothing else", by_name[0].evidence["lowered_by"])
-        clr = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"
-        engine = Region(0x7FFB00000000, 0x1000, 0x7FFB00000000, 0x80, 0x02, MEM_IMAGE, clr)
+        node = r"C:\Program Files\nodejs\node.exe"
+        ntdll = Region(0x7FFC00000000, 0x1000, 0x7FFC00000000, 0x80, 0x02, MEM_IMAGE, SYS)
         from test_analyze import DLL_PE
-        proc, _, ctx = make_process(mem, extra=rwx + [engine],
-                                    files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE, clr.lower(): DLL_PE})
+        by_name = analyze(*make_process(mem, extra=rwx + [ntdll], name="node.exe", path=node,
+                                        files={node.lower(): EXE_PE, DLL.lower(): DLL_PE, SYS.lower(): DLL_PE})[::2])
+        self.assertEqual(rules(by_name), [("unbacked-exec", "medium")])                   # info before q5-qa H1
+        self.assertIn("memory shape not verified", by_name[0].evidence["uncertain"])
+        self.assertIn(f"the process is {node} (nothing else", by_name[0].evidence["lowered_by"])
+        clr = CLRJIT
+        engine = Region(0x7FFB00000000, 0x1000, 0x7FFB00000000, 0x80, 0x02, MEM_IMAGE, clr)
+        proc, mem, ctx = make_process(mem, extra=rwx + [engine, ntdll],
+                                      files={EXE.lower(): EXE_PE, DLL.lower(): DLL_PE, clr.lower(): DLL_PE,
+                                             SYS.lower(): DLL_PE})
+        clr_header(mem, EXE_BASE)                                              # a .NET program
         self.assertIn("clrjit.dll is loaded", analyze(proc, ctx)[0].evidence["lowered_by"])
 
 
@@ -255,6 +386,48 @@ class Output(unittest.TestCase):
         self.assertIn("Do\\x1b[2J\\x0aFAKE LINE", out)
         self.assertIn("\\u202e", out)
 
+    def test_surrogates_unassigned_and_astral_format_characters_are_escaped(self):
+        # e5-qa (phase 4): Cs and Cn were printed (a lone surrogate became "?" on a UTF-8 stream, hiding what it
+        # was), and a tag character above U+FFFF was written as \\u plus five digits, which reads as two characters
+        from ghosthunter.cli import clean
+        import unicodedata
+        self.assertEqual(clean("a\udc80b"), "a\\udc80b")
+        self.assertEqual(clean("\U000e0041"), "\\U000e0041")
+        self.assertEqual(clean("\U0010ffff"), "\\U0010ffff")
+        for c in "\ufdd0\uffff" + "".join(c for c in "\u2065\u0378" if unicodedata.category(c) == "Cn"):
+            self.assertNotIn(c, clean(f"a{c}b"))
+        for c in "C:\\Program Files\\\u00e9\\\u4e2d.dll\ue000":     # letters and private use (Co) are printed
+            self.assertEqual(clean(c), c, hex(ord(c)))
+
+    def test_a_bug_is_an_escaped_traceback_and_exit_2_not_findings(self):
+        # e1-terminal's L-G1: main() had no catch-all, so a bug ended in a raw traceback and exit 1 (= findings)
+        from ghosthunter import cli
+        import contextlib, io
+        from unittest import mock
+        err = io.StringIO()
+        boom = RuntimeError("bad \x1b]0;T\x07 name \u202e\U000e0041 end")
+        with mock.patch.object(cli, "build_parser", side_effect=boom), contextlib.redirect_stderr(err):
+            self.assertEqual(cli.main([]), 2)
+        text = err.getvalue()
+        self.assertIn("Traceback (most recent call last):", text)
+        self.assertIn("RuntimeError: bad \\x1b]0;T\\x07 name \\u202e\\U000e0041 end", text)
+        self.assertFalse(any(c in text for c in "\x1b\x07\u202e\U000e0041"))
+        for stop in (KeyboardInterrupt(), SystemExit(3)):            # not bugs: not caught
+            with mock.patch.object(cli, "build_parser", side_effect=stop), self.assertRaises(type(stop)):
+                cli.main([])
+
+    def test_a_usage_error_cannot_drive_the_terminal(self):
+        # argparse repeats an unknown argument in its error; one starting with - is taken for an option
+        from ghosthunter import cli
+        import contextlib, io
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as stop:
+            cli.main(["-\x1b]0;T\x07x", "--name", "a", "\u202ebad"])
+        self.assertEqual(stop.exception.code, 2)
+        self.assertNotIn("\x1b", err.getvalue())
+        self.assertNotIn("\u202e", err.getvalue())
+        self.assertIn("-\\x1b]0;T\\x07x", err.getvalue())
+
     def test_a_limit_is_printed_for_a_process_without_findings(self):
         proc, _, ctx = make_process()
         proc.limits.append("stacks of 3 threads not read")
@@ -270,8 +443,25 @@ class Output(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             written = dump(proc, analyze(proc, ctx), d)
             self.assertEqual(len(written), 1)                     # pe-in-memory and thread-start: one block, one file
-            self.assertEqual(os.listdir(d), [os.path.basename(written[0])])
+            self.assertEqual(os.listdir(d), [os.path.basename(written[0]["file"])])
             self.assertTrue(os.listdir(d)[0].startswith("notes.txt_evil.exe_4242_"))
+
+    def test_dump_never_overwrites_and_records_each_copy(self):
+        mem = Memory()
+        mem.put(HEAP, make_pe(b"\xc3"))
+        proc, _, ctx = make_process(mem, extra=[Region(HEAP, 0x3000, HEAP, RX, RX, MEM_PRIVATE)],
+                                    threads=[Thread(7, HEAP + 0x10)])
+        found = analyze(proc, ctx)
+        with tempfile.TemporaryDirectory() as d:
+            first = dump(proc, found, d)
+            path, data = first[0]["file"], Path(first[0]["file"]).read_bytes()
+            self.assertEqual(first[0]["sha256"], hashlib.sha256(data).hexdigest())
+            self.assertEqual((first[0]["pid"], first[0]["start"], first[0]["size"]), (4242, f"{HEAP:#x}", len(data)))
+            self.assertEqual(dump(proc, found, d), first)                 # the same bytes again: kept, still listed
+            Path(path).write_bytes(b"an earlier, different copy")
+            self.assertEqual(dump(proc, found, d), [])
+            self.assertEqual(Path(path).read_bytes(), b"an earlier, different copy")
+            self.assertTrue(any("not overwritten" in x for x in proc.limits), proc.limits)
 
     def test_no_invisible_or_bidi_characters_in_the_source(self):
         for path in list((ROOT / "ghosthunter").glob("*.py")) + list((ROOT / "tests").glob("*.py")):

@@ -1,5 +1,109 @@
 # Changelog
 
+## Unreleased
+
+### Security
+- GH-1: a genuine JIT engine or Chromium process lowered findings in memory that something else marks as injected.
+  A thread start in private memory was `high` instead of `critical` in any JIT host; a stack return into an
+  allocation that a thread started in, that starts with a known stub, that holds a PE image, or that a hook or an
+  import slot leads into was `info` (after a call) or `low` (masked) next to the `critical` finding on the same
+  memory; and a hook of a Chromium-sandbox ntdll stub into such an allocation was `low`. A thread start is now
+  `critical` in every process, and nothing in such an allocation is lowered: the evidence has `jit_engine` and
+  `not_lowered` (why) instead of `lowered_by` (tests/test_gh1.py).
+- GH-1 (q5-qa review of the change above, M1): an allocation holding a PE image or starting with a known stub
+  was marked only while executable, so a sleep-masked one (allocated RWX, now RW) in a genuine JIT host still gave
+  a masked return `low`, or no finding for an 8-byte aligned return value. Memory allocated executable is marked
+  in either state now.
+- GH-1 (same review, M2 and M3): a Chromium-sandbox hook into an allocation that an import slot also leads into
+  stayed `low`, because the import table was read after the hooks; it is `critical` now. And a return after a
+  call into the destination of a hook lowered as Chromium's sandbox became `critical` ("injected") next to the
+  `low` hook ("expected") on the same memory; that memory keeps the JIT host's level again, as in 0.3.1.
+- A genuine runtime DLL lent full JIT or Chromium trust to any program that loaded it: a native `evil.exe` in
+  Downloads loading the installed `clrjit.dll` had its own private code at `info`/`low` (q5-qa, INFO-1). Full
+  trust from a JIT or Chromium DLL now needs the program at an install location too, or for the .NET runtimes a
+  CLR header in the program's image or in an image in its folder (per-user .NET apps keep it); otherwise the
+  by-name level applies, with the reason in the evidence.
+- A return into the memory a hook lowered as Chromium's sandbox leads into is graded as that hook: `low`, or
+  `medium` when Chromium is known by name only, with `not_measured` in the evidence (q5-qa, R1). It was the JIT
+  host's `info`, from the V8-heap reason, which does not apply to the broker's thunks; an 8-byte aligned masked
+  return there is no longer skipped as a JIT object pointer. README: the test count is 91 (it said 74).
+- `modified-code` reported a PE32 image in a 64-bit process (an IL-only .NET assembly: System.Numerics.dll and
+  Microsoft.CSharp.dll from the GAC in PowerShell 5.1, eight framework assemblies and the app in .NET 8) as
+  changed in 2 bytes: the expected bytes had its x86 relocation applied, which the 64-bit loader never does.
+  Measured on dumps of processes the probes started themselves: all 10 PE32 images held their file's bytes at
+  their relocation site. The expected image is now the file's unrelocated bytes there; any other byte is still a
+  change (docs in the phase-5 S1c note).
+- The CLR-header trust of the change above (q5-qa review, M1 and M2): any image with a CLR header in the program's
+  folder counted, so a DLL dropped next to it restored full trust; now only `<program name>.dll`, the apphost's
+  assembly. And any non-zero data directory 14 counted as a CLR header (size 1, rva 0); now it must lead to a COR20
+  header inside the image with cb 0x48 and runtime version 2. README Limits names what still regains trust.
+- The broker-memory grading of the change above lowered a return into a sandbox hook's destination also in a
+  process that is no JIT host (rundll32.exe with the genuine chrome_elf.dll: critical before, `low` after; q5-qa
+  gh1_broker_nonjit). It applies in a JIT host only now; elsewhere that return is `critical` again.
+- The PE32 rule of the change above applies only to images whose COR20 header (in memory, cb 0x48) is flagged
+  IL-only, which is what was measured; a native PE32 is compared relocated as before.
+- q5-qa H1 (from phase 4): trust by install location or by a runtime DLL lowered unmarked private executable
+  memory to `info`/`low` in any installed program a runtime DLL was loaded into (rundll32.exe, or notepad.exe after
+  an injector's LoadLibrary of clrjit.dll). Such memory now stays at least `medium` (stack-return and
+  unbacked-exec), with `uncertain: runtime-trusted process; memory shape not verified` in the evidence. A raise:
+  real JIT memory in PowerShell, .NET and Chromium is `medium` too until the memory's shape is verified.
+- Three more ways around that floor (q5-qa review of 08): an 8-byte aligned sleep-masked return in a runtime-trusted
+  host gave no finding (now `medium`, `uncertain`); notepad.exe with the genuine chrome.dll lowered a
+  sandbox-stub hook into shellcode, and a return there, to `low` (Chromium now also needs chrome.dll beside the
+  program or in a version folder of it; otherwise `medium`); and a jump into private memory written into clr.dll,
+  or int3 in a clr.dll in Temp, was "patched its own code", `info`, by name (a runtime's own patch now counts only
+  at its install location and only while it stays inside the module; anything else is a hook at its usual level).
+- Tests: the export-lookup speed guard measures CPU time (time.process_time) instead of wall-clock time, with the
+  same 5 s limit, so a loaded machine no longer fails it (it failed once for q5-qa and once here under load).
+- A hook of an ntdll function that Chromium's sandbox broker intercepts, into private memory, was lowered from
+  `critical` to `low` when any module named `chrome.dll`, `chrome_elf.dll` or `libcef.dll` was loaded from any folder,
+  or when two V8 files (even empty) lay next to the program. It is `low` now only when that module, or the program
+  with the V8 files, is at an install location (the rule of the JIT entry below); otherwise `medium`, with "Chromium
+  by name only; location not verified" in `evidence.lowered_by`. Per-user Chrome and Electron apps' broker hooks
+  show `medium`.
+- A JIT engine's or JIT host's name alone no longer lowers a severity fully. A process named `node.exe` or
+  `powershell.exe` from a user folder, or one that loads a `clr.dll` from `%TEMP%`, had a stack return into private
+  memory reported as `info` (after a call) or `low` (masked) instead of `critical`, and executable memory as `info`.
+  - Full lowering now needs the DLL's path, or the program's for a host named like one, at its install location:
+    `Windows\System32` or `SysWOW64`, `Windows\Microsoft.NET\Framework*`, or `Program Files*`, on the drive of the
+    process's own `ntdll.dll`, with no `.` or `..` component and no other module at the same path.
+  - A name at any other location (also a per-user install such as VS Code's default one) gives a stack return
+    `medium`, executable memory its ordinary level and a thread start `high`, with "JIT host by name only; location
+    not verified" in the evidence.
+  - V8's files next to the program (`v8_context_snapshot.bin`, `snapshot_blob.bin`, `icudtl.dat`, even empty)
+    give full lowering only when the program's own path passes the same check; next to a program in a user
+    folder they count as a name only. Per-user Electron apps (VS Code's default install, Discord, Obsidian)
+    therefore get `medium` for a stack return into generated code, not `info`.
+- A scanned process could make ghost-hunter open files on a server it chose: the folder of a program started from
+  a share (looked at for V8's files) and modules mapped from a drive letter mapped to a share. Opening them sends
+  the scanning account's credentials to that server. Only paths on a local disk are opened now, by the same rules as
+  njuj-forensics' `memcore.files.local_path`; what is refused is listed as `incomplete:`. Device paths without a
+  drive letter were reported as `phantom-module` (high) because the lookup failed; they are listed as not opened
+  instead, and a module deleted while mapped (`C:\$Extend\$Deleted\...`) is still a phantom (tests/test_paths.py).
+
+### Output
+- Text output escapes lone surrogates and unassigned code points as well as control, format and separator
+  characters, and writes code points above U+FFFF as `\UXXXXXXXX` (they were `\u` plus five digits, which reads as
+  two characters). A usage error repeats the offending argument escaped (argparse printed it raw), and the
+  `--dump` folder is printed escaped.
+- An internal error ends with exit code 2 and its traceback printed escaped, one line at a time; it used to end
+  in a raw traceback with exit code 1, which means findings.
+- `--dump` opens each file exclusively and never overwrites one already in the folder: the same bytes are
+  kept, other content is left alone and the block is listed under `incomplete:`. With `--json` the report gains
+  `dumps`: each copy's file, SHA-256, pid, process, rule, address, allocation start, requested and read size.
+
+### Performance
+- Comparing a module's code with its file skips equal 4 KB blocks at once, and `Process.module_at` uses a
+  sorted lookup when modules do not overlap (otherwise the ordered search as before). Same results, checked
+  against the previous code on 2,000 random comparisons and 200 module layouts (tests/test_fastpaths.py).
+  RAMTRACE on an explorer.exe dump (367 modules): 44.6 s -> 9.8 s with identical findings.
+
+## 0.3.1
+
+### Output
+- Text output: the severity symbols (heavy X, warning sign, bullet, middle dot) are gone; the severity word
+  carries the result, and detail lines move two columns left to stay aligned. JSON output is unchanged.
+
 ## 0.3.0
 
 A scanned process controls its own memory, its TEBs and PEB, the names of its modules, and sometimes

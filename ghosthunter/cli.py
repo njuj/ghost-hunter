@@ -4,22 +4,23 @@ Exit codes: 0 nothing at or above --fail-on · 1 findings · 2 could not run."""
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sys
 import time
+import traceback
 import unicodedata
 
 from . import __version__
 from .model import RANK, SEVERITIES, Finding, Process
 
-ICON = {"critical": "✖", "high": "✖", "medium": "⚠", "low": "•", "info": "·"}
 COLOR = {"critical": "1;31", "high": "31", "medium": "33", "low": "36", "info": "2"}
 
 
 def build_parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="ghost-hunter",
+    ap = _Parser(prog="ghost-hunter",
                                  description="Find code injected into running Windows processes: reflective DLLs, "
                                              "shellcode threads, hollowed processes, hooks and stomped modules.")
     ap.add_argument("--pid", type=int, action="append", default=[], help="scan this process (repeatable); default: all")
@@ -48,11 +49,27 @@ def _hex(b: bytes) -> str:
     return " ".join(f"{x:02x}" for x in b[:16])
 
 
+# Cs: a lone surrogate (a Windows name can hold one) cannot be written to a UTF-8 stream and would show as "?";
+# Cn: unassigned in this Python's Unicode version, which a later version (or the terminal's) may make a format character
+_UNSAFE = frozenset(("Cc", "Cf", "Zl", "Zp", "Cs", "Cn"))
+
+
+def _escaped(c: str) -> str:
+    n = ord(c)
+    return f"\\x{n:02x}" if n < 0x100 else f"\\u{n:04x}" if n < 0x10000 else f"\\U{n:08x}"
+
+
 def clean(text: str) -> str:
-    """Text that came from a process (its name, module paths, export names), safe to print: control, bidi and
-    line-separator characters are shown escaped, so they cannot move the cursor, add a line or reverse a name."""
-    return "".join((f"\\x{ord(c):02x}" if ord(c) < 0x100 else f"\\u{ord(c):04x}")
-                   if unicodedata.category(c) in ("Cc", "Cf", "Zl", "Zp") else c for c in text)
+    """Text that came from a process (its name, module paths, export names) or from the command line, safe to
+    print: control, format (bidi, zero-width, tag), line-separator, lone-surrogate and unassigned characters are
+    shown escaped (newline and tab too: a title or detail is one line), so they cannot move the cursor, add a line
+    or reverse a name."""
+    return "".join(_escaped(c) if unicodedata.category(c) in _UNSAFE else c for c in text)
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message):
+        super().error(clean(message))     # argparse quotes the offending argument (a name can start with -)
 
 
 def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: float, min_sev: str, color: bool,
@@ -75,9 +92,9 @@ def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: 
         for k in sorted(shown_wide, key=lambda k: (RANK[k[1]], -len(seen[k]))):
             f = seen[k][0][1]
             n = len({p.pid for p, _ in seen[k]})
-            lines.append(f"   {paint(f'{ICON[f.severity]} {f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
+            lines.append(f"   {paint(f'{f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
                          + paint(f"  in {n} processes", "2"))
-            lines.append(paint(f"              └ {clean(f.detail)}", "2"))
+            lines.append(paint(f"            └ {clean(f.detail)}", "2"))
         lines.append("")
     for proc, findings in results:
         for f in findings:
@@ -90,11 +107,11 @@ def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: 
         for f in shown:
             where = f"  {f.address:#x}" if f.address is not None else ""
             tech = f"  {f.technique}" if f.technique else ""
-            lines.append(f"   {paint(f'{ICON[f.severity]} {f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
+            lines.append(f"   {paint(f'{f.severity.upper():<8}', COLOR[f.severity])} {clean(f.title)}"
                          + paint(where + tech, "2"))
-            lines.append(paint(f"              └ {clean(f.detail)}", "2"))
+            lines.append(paint(f"            └ {clean(f.detail)}", "2"))
             if f.preview and RANK[f.severity] <= RANK["high"]:
-                lines.append(paint(f"                {_hex(f.preview)}", "35"))
+                lines.append(paint(f"              {_hex(f.preview)}", "35"))
         for limit in proc.limits:
             lines.append(paint(f"   incomplete: {clean(limit)}", "33"))
         lines.append("")
@@ -110,7 +127,10 @@ def render(results: list[tuple[Process, list[Finding]]], skipped: int, elapsed: 
     return "\n".join(lines) + "\n"
 
 
-def dump(proc: Process, findings: list[Finding], folder: str) -> list[str]:
+def dump(proc: Process, findings: list[Finding], folder: str) -> list[dict]:
+    """Save the memory behind each finding up to high severity, one file per block. A file already in the folder is
+    never overwritten: one with the same bytes is kept as the copy, a different one is listed as a limit. Each copy
+    is returned with its SHA-256 and where it came from."""
     os.makedirs(folder, exist_ok=True)
     written, done = [], set()
     name = re.sub(r"[^\w.-]", "_", proc.name)            # a process name can hold ':' (an alternate data stream)
@@ -125,13 +145,35 @@ def dump(proc: Process, findings: list[Finding], folder: str) -> list[str]:
         done.add((start, size))
         data = proc.read(start, size)
         path = os.path.join(folder, f"{name}_{proc.pid}_{f.address:#x}_{f.rule}.bin")
-        with open(path, "wb") as fh:
-            fh.write(data)
-        written.append(path)
+        try:
+            with open(path, "xb") as fh:
+                fh.write(data)
+        except FileExistsError:
+            if not (os.path.isfile(path) and not os.path.islink(path) and _same_bytes(path, data)):
+                proc.limits.append(f"--dump: {os.path.basename(path)} is already in {folder} with other content; "
+                                   f"not overwritten, this block was not saved")
+                continue
+        written.append({"file": path, "sha256": hashlib.sha256(data).hexdigest(), "pid": proc.pid,
+                        "process": proc.name, "rule": f.rule, "address": f"{f.address:#x}", "start": f"{start:#x}",
+                        "requested": size, "size": len(data)})
     return written
 
 
+def _same_bytes(path: str, data: bytes) -> bool:
+    with open(path, "rb") as fh:
+        return fh.read(len(data) + 1) == data
+
+
 def main(argv: list[str] | None = None) -> int:
+    try:
+        return _main(argv)
+    except Exception:  # noqa: BLE001 - a bug: Python's traceback, escaped (it can quote process data); 2, not 1 (findings)
+        for line in traceback.format_exc().rstrip("\n").split("\n"):   # not splitlines(): it also splits on \x1c, \x85, \u2028
+            print(clean(line), file=sys.stderr)
+        return 2
+
+
+def _main(argv: list[str] | None) -> int:
     for s in (sys.stdout, sys.stderr):   # a piped Windows console is cp1252: never crash on a glyph
         try:
             s.reconfigure(encoding="utf-8", errors="replace")
@@ -180,11 +222,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps({"version": __version__, "schema_version": 2, "skipped": skipped, "exited": exited, "processes": [
             {"pid": p.pid, "name": p.name, "path": p.path, "wow64": p.wow64, "complete": not p.limits, "limits": p.limits,
-             "findings": [f.to_dict() for f in fs]} for p, fs in results]}, indent=2))
+             "findings": [f.to_dict() for f in fs]} for p, fs in results],
+            **({"dumps": dumped} if args.dump else {})}, indent=2))
     else:
         color = not args.no_color and sys.stdout.isatty() and "NO_COLOR" not in os.environ
         sys.stdout.write(render(results, skipped, elapsed, args.min_severity, color, exited))
         if dumped:
-            print(f" dumped {len(dumped)} region(s) to {args.dump}")
+            print(f" dumped {len(dumped)} region(s) to {clean(args.dump)}")
     worst = min((RANK[f.severity] for _, fs in results for f in fs), default=99)
     return 1 if worst <= RANK[args.fail_on] else 0

@@ -12,8 +12,9 @@ def _align(n: int, a: int) -> int:
 
 
 def make_pe(code: bytes, *, image_base: int = 0x180000000, relocs: list[int] = (), exports: dict[str, int] | None = None,
-            dll_name: str = "test.dll") -> bytes:
-    """A 64-bit PE: .text at RVA 0x1000 holding `code`, an export table and DIR64 relocations at the given RVAs."""
+            dll_name: str = "test.dll", pe32: bool = False) -> bytes:
+    """A 64-bit PE: .text at RVA 0x1000 holding `code`, an export table and DIR64 relocations at the given RVAs.
+    pe32: a 32-bit PE (PE32 optional header, HIGHLOW relocations) instead."""
     exports = exports or {}
     text_rva = 0x1000
     rdata_rva = text_rva + _align(max(len(code), 1), SECT_ALIGN)
@@ -46,7 +47,7 @@ def make_pe(code: bytes, *, image_base: int = 0x180000000, relocs: list[int] = (
     for r in relocs:
         pages.setdefault(r & ~0xFFF, []).append(r & 0xFFF)
     for page, offs in sorted(pages.items()):
-        entries = [(10 << 12) | o for o in offs]
+        entries = [((3 if pe32 else 10) << 12) | o for o in offs]
         if len(entries) % 2:
             entries.append(0)
         blocks += struct.pack("<II", page, 8 + 2 * len(entries)) + b"".join(struct.pack("<H", e) for e in entries)
@@ -55,24 +56,30 @@ def make_pe(code: bytes, *, image_base: int = 0x180000000, relocs: list[int] = (
                 (".reloc", reloc_rva, reloc, 0x42000040)]
     headers_size = FILE_ALIGN
     e_lfanew = 0x80
-    opt_size = 240
+    opt_size = 224 if pe32 else 240
     hdr = bytearray(headers_size)
     hdr[0:2] = b"MZ"
     struct.pack_into("<I", hdr, 0x3C, e_lfanew)
     hdr[e_lfanew:e_lfanew + 4] = b"PE\0\0"
-    struct.pack_into("<HHIIIHH", hdr, e_lfanew + 4, 0x8664, len(sections), 0, 0, 0, opt_size, 0x2022)
+    struct.pack_into("<HHIIIHH", hdr, e_lfanew + 4, 0x14C if pe32 else 0x8664, len(sections), 0, 0, 0, opt_size,
+                     0x2102 if pe32 else 0x2022)
     opt = e_lfanew + 24
     size_of_image = reloc_rva + _align(len(reloc), SECT_ALIGN)
-    struct.pack_into("<HBBIIIII", hdr, opt, 0x20B, 14, 0, _align(len(code), FILE_ALIGN), 0, 0, text_rva, text_rva)
-    struct.pack_into("<Q", hdr, opt + 24, image_base)
+    struct.pack_into("<HBBIIIII", hdr, opt, 0x10B if pe32 else 0x20B, 14, 0, _align(len(code), FILE_ALIGN), 0, 0,
+                     text_rva, text_rva)
+    if pe32:                                                        # BaseOfData, then a 4-byte ImageBase
+        struct.pack_into("<II", hdr, opt + 24, rdata_rva, image_base)
+    else:
+        struct.pack_into("<Q", hdr, opt + 24, image_base)
     struct.pack_into("<II", hdr, opt + 32, SECT_ALIGN, FILE_ALIGN)
     struct.pack_into("<HHHHHH", hdr, opt + 40, 6, 0, 0, 0, 6, 0)
     struct.pack_into("<II", hdr, opt + 56, size_of_image, headers_size)
     struct.pack_into("<HH", hdr, opt + 68, 3, 0x0160)                 # console, dynamic base + NX + high-entropy VA
-    struct.pack_into("<QQQQ", hdr, opt + 72, 0x100000, 0x1000, 0x100000, 0x1000)
-    struct.pack_into("<I", hdr, opt + 108, 16)
-    struct.pack_into("<II", hdr, opt + 112, rdata_rva, len(rdata))      # export directory
-    struct.pack_into("<II", hdr, opt + 112 + 5 * 8, reloc_rva, len(reloc))
+    struct.pack_into("<IIII" if pe32 else "<QQQQ", hdr, opt + 72, 0x100000, 0x1000, 0x100000, 0x1000)
+    dirs = opt + (96 if pe32 else 112)
+    struct.pack_into("<I", hdr, dirs - 4, 16)
+    struct.pack_into("<II", hdr, dirs, rdata_rva, len(rdata))      # export directory
+    struct.pack_into("<II", hdr, dirs + 5 * 8, reloc_rva, len(reloc))
     body = bytearray()
     sec = opt + opt_size
     raw = headers_size

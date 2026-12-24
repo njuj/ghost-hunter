@@ -17,6 +17,7 @@ have done on its own:
 from __future__ import annotations
 
 import bisect
+import itertools
 import ntpath
 import os
 import re
@@ -50,6 +51,9 @@ CHROMIUM_SANDBOX_NT = {
 
 # Runtimes that rewrite their own code while they run (GC write barriers, lazily bound imports).
 SELF_PATCHING = {"clr.dll", "coreclr.dll", "mscorwks.dll", "msys-2.0.dll", "cygwin1.dll", "jvm.dll", "mono-2.0-bdwgc.dll"}
+# The two whose own changes are known from the bytes (_runtime_patch): clr.dll 4.8 (x64, x86) and coreclr.dll 8 and 10,
+# workstation and server GC, concurrent or not, 10 MB and 1.5 GB heaps. Any other change there is not the runtime's.
+MEASURED_RUNTIMES = {"clr.dll", "coreclr.dll"}
 
 # Starts of widely published shellcode stubs (Metasploit/Cobalt Strike style API-hashing loaders).
 STUBS = [
@@ -73,6 +77,7 @@ class Context:
     files: dict[str, pelib.PE | None] = field(default_factory=dict)
     images: dict[tuple[str, int, int], bytes] = field(default_factory=dict)
     tables: dict[str, tuple[list[tuple[int, int]], list[int], dict[int, str]]] = field(default_factory=dict)
+    barriers: dict[tuple[str, int, int], dict[int, bytes]] = field(default_factory=dict)
     read_file: object = None
 
     def _parse(self, path: str, size: int) -> pelib.PE | None:
@@ -111,6 +116,10 @@ _NTDLL = re.compile(r"([a-z]):\\windows\\(system32|syswow64)\\ntdll\.dll")
 UNVERIFIED = "JIT host by name only; location not verified"
 RUNTIME_FLOOR = ("runtime-trusted process; memory shape not verified: an injector can make an installed program load "
                  "a runtime DLL, so this is not lowered below medium")
+
+
+ALIGNED = ("the value is 8-byte aligned: a pointer to an object the runtime keeps in this memory (.NET has data in pages it "
+           "reserved as executable) looks the same, and so does one return address in eight")
 
 
 def _normal(path: str | None) -> str:
@@ -308,6 +317,99 @@ def jump_target(code: bytes, addr: int, read, is64: bool = True) -> int | None:
     if len(code) >= 7 and 0xB8 <= code[0] <= 0xBF and code[5] == 0xFF and code[6] in (0xE0 + code[0] - 0xB8, 0xD0 + code[0] - 0xB8):
         return struct.unpack_from("<I", code, 1)[0]
     return None
+
+
+# The write barriers a .NET runtime carries in its file, with 0xF0 bytes where it later writes heap addresses. It copies
+# one over JIT_WriteBarrier (x64; a barrier itself) or, for each register, into int3 filler (x86; the ecx form is kept).
+_BARRIER64 = re.compile(rb"(?:\x48\x89\x11|\x4c\x8b\xc1).{0,6}?[\x48\x49]\xb8\xf0{8}", re.DOTALL)
+_JIT_WRITE_BARRIER = bytes.fromhex("488911488bc149b8") + b"\xf0" * 8
+_BARRIER32 = re.compile(rb"\x89\x0a\x81\xf9\xf0{4}")
+# Its end: the last card byte set to 0xFF and `ret`, with the padding and `rep ret` that mark the end of some.
+_BARRIER_END = re.compile(rb"\xff\xc3(?:(?:\x66*\x0f\x1f(?:\x00|\x44\x00\x00|\x80\x00{4}|\x84\x00{5}))+\xf3\xc3)?")
+MAX_BARRIER, MAX_BARRIERS = 0x100, 32       # bytes of one copy (the longest measured was 179), copies looked at in a file
+
+
+def _barrier_copy(live: bytes, need: int, sources: list[bytes], width: int) -> bool:
+    """The first `need` bytes of `live` are one of the barriers `sources` from its first byte on, with a user-mode
+    address (x86: any value) in each address field that was written. Only after the last byte of a complete barrier may
+    the rest of a longer one follow, at its own offset: what an earlier copy left there."""
+    ends, todo = {0}, [0]
+    while todo:
+        pos = todo.pop()
+        for src in sources:
+            i = pos
+            while i < min(len(src), len(live)):
+                if src[i:i + width] == b"\xf0" * width and (width == 4 or live[i + 6:i + 8] == b"\0\0"):
+                    i += width
+                elif src[i] == live[i]:
+                    i += 1
+                else:
+                    break
+            if i >= need > pos:
+                return True
+            if i == len(src) and i not in ends:
+                ends.add(i)
+                todo.append(i)
+    return False
+
+
+def _runtime_patch(proc: Process, start: int, disk: bytes, sources: dict[int, bytes], a: int, b: int) -> bool:
+    """Is the changed run [a, b) of the section at `start` (`disk`: its expected bytes, `sources`: _barriers of them) one
+    of the changes clr.dll and coreclr.dll make to themselves? Only what the bytes show, before and after; a change next
+    to one is not."""
+    n = b - a
+    # the thread slot (TlsSlots[0] in the file) in `mov r64, gs:[disp32]`
+    if not proc.wow64:
+        for d in range(max(a - 3, 5), a + 1):
+            op = disk[d - 5:d]
+            if b <= d + 4 and op[:1] == b"\x65" and op[1] in (0x48, 0x4C) and op[2] == 0x8B and op[3] & 0xC7 == 4 \
+                    and op[4] == 0x25 and disk[d:d + 4] == b"\x80\x14\0\0":
+                now = proc.read(start + d - 5, 9)
+                return now[:5] == op and _tls_slot(now[5:], 0x1480, 8)
+    # a getter of the thread or domain: in the file `jmp short` to `xor eax, eax; ret` and int3 filler
+    load, zero, slots, ptr = ((b"\x64\xa1", b"\x33\xc0\xc3", 0xE10, 4) if proc.wow64 else
+                              (b"\x65\x48\x8b\x04\x25", b"\x48\x33\xc0\xc3", 0x1480, 8))
+    if n == len(load) + 5 and disk[a] == 0xEB and disk[a + 2:b] == b"\xcc" * (n - 2):
+        to = a + 2 + struct.unpack_from("<b", disk, a + 1)[0]
+        now = proc.read(start + a, n)
+        return (to >= 0 and disk[to:to + len(zero)] == zero and now[:len(load)] == load and now[-1:] == b"\xc3"
+                and _tls_slot(now[len(load):-1], slots, ptr))
+    if proc.wow64:
+        # one zero word between a return's filler and more filler: data the runtime keeps there, never run
+        w = a & ~3
+        if b <= w + 4 and w >= 3 and disk[w - 3:w + 8] == b"\xc3\x90\x90\0\0\0\0\x90\x90\x90\x90":
+            return True
+        live = bytearray(proc.read(start + a, n))
+        if n > MAX_BARRIER or a % 16 or len(live) < 12 or len(live) != n or disk[a:b] != b"\xcc" * n:
+            return False
+        reg = live[1] >> 3
+        if reg in (2, 4) or live[1] != (reg << 3 | 2) or live[3] != 0xF8 | reg:     # edx holds the slot, esp no value
+            return False
+        live[1], live[3] = 0x0A, 0xF9
+        if live[10:12] == bytes((0x81, 0xF8 | reg)):
+            live[11] = 0xF9
+        return _barrier_copy(bytes(live), n, list(sources.values()), 4)
+    # only over JIT_WriteBarrier, the first of its form in clr.dll 4.8 and coreclr.dll 8 (10 changed nothing in place):
+    # the runtime reads the other barriers and leaves them as they are
+    at = next((s for s in sources if disk.startswith(_JIT_WRITE_BARRIER, s)), None)
+    if at is None or a < at or b - at > MAX_BARRIER:
+        return False
+    live = proc.read(start + at, b - at + 8)            # 8 more: an address field may go on in the next page
+    return len(live) >= b - at and _barrier_copy(live, b - at, list(sources.values()), 8)
+
+
+def _tls_slot(disp: bytes, first: int, width: int) -> bool:
+    """One of the 64 TLS slots of the TEB."""
+    off = int.from_bytes(disp, "little") - first
+    return len(disp) == 4 and 0 <= off < 64 * width and off % width == 0
+
+
+def _barriers(disk: bytes, x86: bool) -> dict[int, bytes]:
+    """{offset: code} of the write barriers in a section, each up to its own end."""
+    pattern, align = (_BARRIER32, 1) if x86 else (_BARRIER64, 16)
+    found = (m.start() for m in pattern.finditer(disk) if m.start() % align == 0)
+    ends = ((s, _BARRIER_END.search(disk, s, s + MAX_BARRIER)) for s in itertools.islice(found, MAX_BARRIERS))
+    return {s: disk[s:end.end()] for s, end in ends if end}
 
 
 def _where(proc: Process, addr: int | None) -> tuple[str, bool]:
@@ -546,8 +648,13 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
                 if (lpath, load, s.rva) not in ctx.images:
                     ctx.images[(lpath, load, s.rva)] = full.section_image(s, load, size)
         skip, export_rvas, exports = ctx.tables[lpath]
+        name = m.name.lower()
+        installed = name in SELF_PATCHING and _installed(proc, m.path)
         for s, start, size, pages in dirty:
             expected = ctx.images[(lpath, load, s.rva)]
+            own = installed and name in MEASURED_RUNTIMES
+            if own and (lpath, load, s.rva) not in ctx.barriers:
+                ctx.barriers[(lpath, load, s.rva)] = _barriers(expected, proc.wow64)
             for page in pages:
                 off = page - start
                 lo, hi = max(0, off), min(size, off + 0x1000)
@@ -555,6 +662,10 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
                     continue
                 live = proc.read(start + lo, hi - lo)
                 for a, b in _diff_runs(live, expected[lo:hi], skip, s.rva + lo):
+                    # a runtime's own change only at its install location, and only when the bytes show it is one
+                    if own and _runtime_patch(proc, start, expected, ctx.barriers[(lpath, load, s.rva)], lo + a, lo + b):
+                        selfpatch[m.path] = selfpatch.get(m.path, 0) + (b - a)
+                        continue
                     rva = s.rva + lo + a
                     i = bisect.bisect_right(export_rvas, rva) - 1
                     fn = (export_rvas[i], exports[export_rvas[i]]) if i >= 0 and rva < export_rvas[i] + 16 else None
@@ -575,28 +686,25 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
                             slot = site - site % width - start - lo
                             was = int.from_bytes(expected[lo + slot:lo + slot + width], "little") if slot >= 0 else -1
                             if target is not None:
-                                if not proc.region_at(target).executable:
+                                if proc.region_at(target).executable:
+                                    at = site
+                                elif name in MEASURED_RUNTIMES:
+                                    target = None                    # these keep none there: code that reads as one
+                                else:
                                     continue                         # a data pointer written into the section
-                                at = site
-                            elif 0 <= was < pe.size_of_image:
+                            elif 0 <= was < pe.size_of_image and name not in MEASURED_RUNTIMES:
                                 continue                             # an offset table filled in at run time: data
-                    # q5-qa F3: a runtime's own patch only at its install location, and only when it stays inside
-                    # the module; a jump into private memory or another module is a hook, whatever wrote it
-                    own = m.name.lower() in SELF_PATCHING and _installed(proc, m.path)
-                    if own and target is not None:
-                        dest = resolve(proc, target)[0]
-                        own = dest is not None and m.base <= dest < m.base + m.size
-                    if own:
-                        selfpatch[m.path] = selfpatch.get(m.path, 0) + (b - a)
-                    elif target is not None or fn:
-                        dest, chain = resolve(proc, target)
+                    dest, chain = resolve(proc, target)
+                    # not a hook by a DLL: the runtime's code sent elsewhere in itself, also by way of private memory
+                    inside = name in SELF_PATCHING and dest is not None and m.base <= dest < m.base + m.size
+                    if fn or chain or target is not None and not inside:
                         owner = proc.module_at(dest) if dest is not None else None
                         # the private memory a hook passes through or lands in is reported with the hook
                         for hop in chain + ([] if owner or dest is None else [dest]):
                             r = proc.region_at(hop)
                             if r is not None:
-                                trampolines[r.alloc_base] = owner.path if owner else ""
-                        hooks.append(_Hook(m, fn[1] if fn else f"+{rva:#x}", at, b - a, dest, len(chain)))
+                                trampolines[r.alloc_base] = owner.path if owner and not inside else ""
+                        hooks.append(_Hook(m, fn[1] if fn else f"+{rva:#x}", at, b - a, None if inside else dest, len(chain)))
                     else:
                         patched.setdefault(m.path, []).append((m, s.name, start + lo + a, b - a))
     # hooks, grouped by where they lead
@@ -647,18 +755,28 @@ def check_modules(proc: Process, ctx: Context, jit: str, trampolines: dict[int, 
     for path, n in selfpatch.items():
         findings.append(Finding("modified-code", "info", f"{ntpath.basename(path)} patched its own code",
                                 f"{n:,} bytes differ from disk: this runtime rewrites parts of itself while it runs (expected)",
-                                evidence={"module": path, "bytes": n, "lowered_by": "a runtime known to patch its own code"}))
+                                evidence={"module": path, "bytes": n, "lowered_by": "every one of these bytes is a change this "
+                                          "runtime makes: its GC write barriers and thread-slot reads"}))
     for path, ps in patched.items():
         m = ps[0][0]
         total = sum(p[3] for p in ps)
         size = sum(s.vsize for s in (ctx.pe(path).sections if ctx.pe(path) else []) if s.executable) or 1
         stomped = total > 4096 or (total >= 512 and total / size > 0.05)
-        findings.append(Finding("modified-code", "critical" if stomped else "high",
+        ev = {"module": path, "bytes": total, "places": len(ps), "code_size": size}
+        sev = "critical" if stomped else "high"
+        if m.name.lower() in SELF_PATCHING and _installed(proc, path):
+            if m.name.lower() in MEASURED_RUNTIMES:
+                ev["not_lowered"] = "not one of the changes this runtime is known to make to its own code"
+            elif not stomped:
+                sev = "medium"
+                ev.update(lowered_by="a runtime that patches its own code, at its install location",
+                          uncertain="which changes this runtime makes itself was not measured: this may be one or a patch")
+        findings.append(Finding("modified-code", sev,
                                 f"{m.name} was overwritten in memory (module stomping)" if stomped else f"Code of {m.name} was changed in memory",
                                 f"{total:,} bytes in {len(ps)} place{'s' if len(ps) > 1 else ''} differ from {path} on disk"
                                 + (" (the program's own image)" if _norm(path) == main else ""),
                                 ps[0][2], total, proc.read(ps[0][2], 32), "T1055" if stomped else "T1562",
-                                {"module": path, "bytes": total, "places": len(ps), "code_size": size}))
+                                 ev))
     return findings
 
 
@@ -760,9 +878,6 @@ def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None,
                 continue                                # a return address always follows a call, never starts a block
             if not (r.executable or r.alloc_protect & EXECUTABLE):
                 continue                                # a pointer to data, not a way back into code
-            if jit.endswith(UNVERIFIED) and not r.executable and v % 8 == 0 and r.alloc_base not in marked \
-                    and r.alloc_base not in sandboxed:
-                continue                                # .NET keeps data in RWX-reserved pages: aligned values are object pointers
             if r.executable:
                 if v not in called:
                     if len(called) == MAX_CALL_READS:
@@ -774,7 +889,7 @@ def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None,
             h = hits.setdefault(r.alloc_base, {"tids": [], "ret": v, "masked": False, "region": r})
             if t.tid not in h["tids"]:
                 h["tids"].append(t.tid)
-            if not r.executable:
+            if not r.executable and (v % 8 or not h["masked"] or h["ret"] % 8 == 0):   # an unaligned one says more
                 h["masked"], h["ret"], h["region"] = True, v, r
     if unchecked:
         proc.limits.append(f"{unchecked:,} stack values into executable memory not checked for a call: "
@@ -801,6 +916,8 @@ def check_stacks(proc: Process, jit: str, marked: dict[int, str] | None = None,
         lowered = "lowered_by" in ev
         if lowered and not level and not jit.endswith(UNVERIFIED):
             ev["uncertain"] = RUNTIME_FLOOR
+        if lowered and h["masked"] and h["ret"] % 8 == 0:
+            ev["aligned"] = ALIGNED
         if h["masked"]:
             findings.append(Finding(
                 "stack-return", "critical" if not lowered else level or by_name or "low", "Sleeping code hidden as non-executable memory",

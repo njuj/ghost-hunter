@@ -230,13 +230,13 @@ CLRJIT = r"C:\Windows\Microsoft.NET\Framework64\v4.0.30319\clrjit.dll"
 
 
 class JitHosts(unittest.TestCase):
-    def masked(self, value: int, name: str, path: str = DOTNET, modules=(SYS,), clr: bool = False):
+    def masked(self, value: int, name: str, path: str = DOTNET, modules=(SYS,), clr: bool = False, more=()):
         """A thread whose stack holds `value`, pointing into memory allocated RWX and now RW (.NET's heaps look
         like this, and so does a sleep-masked implant). `modules`: image paths mapped too (ntdll.dll's gives the
         system drive)."""
         mem = Memory()
         mem.put(0x30000000, struct.pack("<QQQ", 0, 0x31002000, 0x31000000))
-        mem.put(0x31000000, struct.pack("<Q", value).ljust(0x2000, b"\0"))
+        mem.put(0x31000000, struct.pack(f"<{1 + len(more)}Q", value, *more).ljust(0x2000, b"\0"))
         mem.put(HEAP, b"\0" * 0x1000)
         images = [Region(0x7FFB00000000 + i * 0x10000, 0x1000, 0x7FFB00000000 + i * 0x10000, 0x80, 0x02, MEM_IMAGE, m)
                   for i, m in enumerate(modules)]
@@ -255,10 +255,28 @@ class JitHosts(unittest.TestCase):
 
     def test_aligned_pointers_into_a_jit_heap_are_not_sleeping_code(self):
         # q5-qa F1 (review of 08): in a runtime-trusted host the aligned skip hid a masked return entirely; it is
-        # medium with `uncertain` now. A host known by name only keeps the phase-4 skip (its level is medium anyway)
+        # medium with `uncertain` now
         found = self.masked(HEAP + 0x40, "dotnet.exe")
         self.assertEqual(trust(found), "trusted")
-        self.assertEqual(self.masked(HEAP + 0x40, "dotnet.exe", r"C:\Users\v\Downloads\dotnet.exe"), [])
+        self.assertIn("8-byte aligned", found[0].evidence["aligned"])
+
+    def test_an_aligned_masked_return_in_a_host_known_by_name_only_is_reported(self):
+        # F1b: the skip stayed for a host known by name only, so a program next to a clrjit.dll hid it completely
+        for name, path, modules in (("dotnet.exe", r"C:\Users\v\Downloads\dotnet.exe", (SYS,)),
+                                    ("evil.exe", r"C:\Users\v\Downloads\evil.exe", (SYS, CLRJIT)),
+                                    ("evil.exe", r"C:\Users\v\Downloads\evil.exe", (SYS, r"C:\Users\v\Downloads\clrjit.dll"))):
+            with self.subTest(path=path, modules=modules):
+                found = self.masked(HEAP + 0x40, name, path, modules)
+                self.assertEqual(rules(found), [("stack-return", "medium")])
+                self.assertIn("JIT host by name only; location not verified", found[0].evidence["lowered_by"])
+                self.assertIn("8-byte aligned", found[0].evidence["aligned"])
+        self.assertNotIn("aligned", self.masked(HEAP + 0x17, "dotnet.exe", r"C:\Users\v\Downloads\dotnet.exe")[0].evidence)
+
+    def test_an_aligned_decoy_does_not_replace_the_unaligned_return_address(self):
+        for stack in ((HEAP + 0x17, HEAP + 0x40), (HEAP + 0x40, HEAP + 0x17)):
+            found = self.masked(stack[0], "dotnet.exe", r"C:\Users\v\Downloads\dotnet.exe", more=stack[1:])
+            self.assertEqual([f.address for f in found], [HEAP + 0x17])
+            self.assertNotIn("aligned", found[0].evidence)
 
     def test_a_return_address_in_a_jit_host_is_low_and_says_why(self):
         found = self.masked(HEAP + 0x17, "dotnet.exe")
